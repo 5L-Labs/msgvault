@@ -74,6 +74,10 @@ Add to Claude Desktop config:
 			if mcpNoSQLiteScanner {
 				duckOpts.DisableSQLiteScanner = true
 			}
+			if cfg.Encryption.Enabled {
+				duckOpts.Encrypted = true
+				duckOpts.EncryptionKey = s.EncryptionKey()
+			}
 			duckEngine, err := query.NewDuckDBEngine(analyticsDir, dbPath, s.DB(), duckOpts)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: Failed to open Parquet engine: %v\n", err)

@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -39,6 +40,7 @@ type DuckDBEngine struct {
 	sqliteDB         *sql.DB       // Direct SQLite connection for FTS and body retrieval
 	sqliteEngine     *SQLiteEngine // Reusable engine for FTS cache, created once if sqliteDB is set
 	hasSQLiteScanner bool          // true if DuckDB's sqlite extension is loaded
+	parquetEncrypted bool          // true if Parquet files use Modular Encryption
 	tempTableSeq     atomic.Uint64 // Unique suffix for temp tables to avoid concurrent collisions
 
 	// optionalCols tracks which columns exist in each Parquet table's schema.
@@ -63,6 +65,16 @@ type DuckDBOptions struct {
 	// queries to route through sqliteEngine, matching the Windows code path.
 	// Useful for testing the non-scanner code path on Linux/macOS.
 	DisableSQLiteScanner bool
+
+	// Encrypted indicates the SQLite database is SQLCipher-encrypted.
+	// DuckDB's sqlite_scanner cannot read SQLCipher files, so this forces
+	// the direct-SQLite fallback path (same as DisableSQLiteScanner).
+	Encrypted bool
+
+	// EncryptionKey is the raw 32-byte key for Parquet Modular Encryption.
+	// When set, all read_parquet() calls include encryption_config.
+	// The key is registered via PRAGMA add_parquet_key on engine creation.
+	EncryptionKey []byte
 }
 
 // NewDuckDBEngine creates a new DuckDB-backed query engine.
@@ -107,7 +119,7 @@ func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, o
 	// DisableSQLiteScanner forces the same fallback on any platform (for testing).
 	// On other platforms, try to load but fall back gracefully (e.g. no internet).
 	var hasSQLiteScanner bool
-	if sqlitePath != "" && runtime.GOOS != "windows" && !opt.DisableSQLiteScanner {
+	if sqlitePath != "" && runtime.GOOS != "windows" && !opt.DisableSQLiteScanner && !opt.Encrypted {
 		if _, err := db.Exec("INSTALL sqlite; LOAD sqlite;"); err != nil {
 			log.Printf("[warn] sqlite_scanner extension unavailable, falling back to direct SQLite: %v", err)
 		} else {
@@ -120,6 +132,24 @@ func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, o
 				hasSQLiteScanner = true
 			}
 		}
+	}
+
+	// Register Parquet encryption key if provided
+	var parquetEncrypted bool
+	if len(opt.EncryptionKey) > 0 {
+		if len(opt.EncryptionKey) < 32 {
+			db.Close()
+			return nil, fmt.Errorf("encryption key must be at least 32 bytes, got %d", len(opt.EncryptionKey))
+		}
+		// Base64-encode the binary key for DuckDB Parquet Modular Encryption
+		// DuckDB's add_parquet_key accepts base64-encoded keys
+		parquetKeyB64 := base64.StdEncoding.EncodeToString(opt.EncryptionKey[:32])
+		pragmaSQL := fmt.Sprintf("PRAGMA add_parquet_key('msgvault_key', '%s')", parquetKeyB64)
+		if _, err := db.Exec(pragmaSQL); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("register parquet encryption key: %w", err)
+		}
+		parquetEncrypted = true
 	}
 
 	// Create reusable SQLiteEngine if we have a direct connection
@@ -136,6 +166,7 @@ func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, o
 		sqliteDB:         sqliteDB,
 		sqliteEngine:     sqliteEngine,
 		hasSQLiteScanner: hasSQLiteScanner,
+		parquetEncrypted: parquetEncrypted,
 	}
 
 	// Probe Parquet schemas for optional columns added in PR #160 (WhatsApp import).
@@ -257,6 +288,15 @@ func (e *DuckDBEngine) hasCol(table, col string) bool {
 		return true // table not probed — assume present
 	}
 	return tbl[col]
+}
+
+// parquetEncryptionOpt returns the encryption_config option for read_parquet()
+// calls when Parquet Modular Encryption is active, or empty string otherwise.
+func (e *DuckDBEngine) parquetEncryptionOpt() string {
+	if e.parquetEncrypted {
+		return ", encryption_config={footer_key: 'msgvault_key'}"
+	}
+	return ""
 }
 
 // parquetCTEs returns common CTEs for reading all Parquet tables.

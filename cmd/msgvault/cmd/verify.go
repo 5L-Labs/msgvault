@@ -43,9 +43,8 @@ Examples:
 	RunE: func(cmd *cobra.Command, args []string) error {
 		email := args[0]
 
-		// Open database
-		dbPath := cfg.DatabaseDSN()
-		s, err := store.Open(dbPath)
+		// Open database (handles encryption if enabled)
+		s, err := openLocalStore()
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}

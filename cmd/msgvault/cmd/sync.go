@@ -41,9 +41,10 @@ Examples:
   msgvault sync you@gmail.com   # Sync specific account`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// Open database
 		dbPath := cfg.DatabaseDSN()
-		s, err := store.Open(dbPath)
+
+		// Open database (handles encryption if enabled)
+		s, err := openLocalStore()
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}

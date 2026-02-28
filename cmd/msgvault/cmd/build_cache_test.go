@@ -1697,7 +1697,7 @@ func TestCacheNeedsBuild(t *testing.T) {
 			wantReason: "invalid sync state",
 		},
 		{
-			name: "DBOpenFailure_NeedsBuild",
+			name: "DBQueryFailure_NeedsBuild",
 			setup: func(t *testing.T, dbPath, analyticsDir string) {
 				// Replace DB file with a directory so store.Open fails
 				_ = os.Remove(dbPath)
