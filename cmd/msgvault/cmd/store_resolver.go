@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/wesm/msgvault/internal/encryption"
 	"github.com/wesm/msgvault/internal/remote"
 	"github.com/wesm/msgvault/internal/store"
 )
@@ -128,8 +130,23 @@ func OpenRemoteStore() (RemoteStore, error) {
 }
 
 // openLocalStore opens the local SQLite database.
+// If encryption is enabled in config, it retrieves the key from the configured
+// provider and opens with SQLCipher encryption.
 func openLocalStore() (*store.Store, error) {
 	dbPath := cfg.DatabaseDSN()
+
+	if cfg.Encryption.Enabled {
+		provider, err := encryption.NewProvider(cfg.Encryption, dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("creating encryption provider: %w", err)
+		}
+		key, err := provider.GetKey(context.Background())
+		if err != nil {
+			return nil, fmt.Errorf("retrieving encryption key: %w", err)
+		}
+		return store.OpenEncrypted(dbPath, key)
+	}
+
 	return store.Open(dbPath)
 }
 
