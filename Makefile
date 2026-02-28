@@ -15,6 +15,12 @@ LDFLAGS_RELEASE := $(LDFLAGS) -s -w
 # Default build tags applied to every go build/test/bench invocation.
 # - fts5: enable the SQLite FTS5 full-text search extension
 # - sqlite_vec: enable the sqlite-vec extension for vector search
+#
+# Encryption-at-rest is provided by the SQLite3MultipleCiphers fork of
+# mattn/go-sqlite3 (jgiannuzzi/go-sqlite3 sqlite3mc-2.2.7), wired up via a
+# replace directive in go.mod. That fork bundles SQLite 3.51 with SQLCipher v4
+# wire compatibility, so no extra CGO_CFLAGS are needed and sqlite-vec works
+# alongside encryption.
 BUILD_TAGS := fts5 sqlite_vec
 
 .PHONY: build build-release install clean test test-v fmt lint lint-ci tidy shootout run-shootout install-hooks bench help
@@ -67,7 +73,7 @@ test-pg:
 		exit 1; \
 	fi
 	@echo "PostgreSQL backend is scaffold-only; this target is expected to fail until docs/PG_STATUS.md blockers are resolved." >&2
-	go test -tags fts5 ./...
+	go test -tags "$(BUILD_TAGS)" ./...
 
 # Format code
 fmt:

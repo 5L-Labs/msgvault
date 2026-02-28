@@ -78,6 +78,7 @@ func runServe(cmd *cobra.Command, args []string) error {
 	}
 
 	// Open database (handles encryption if enabled)
+	dbPath := cfg.DatabaseDSN()
 	s, err := openLocalStore()
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
@@ -117,7 +118,6 @@ func runServe(cmd *cobra.Command, args []string) error {
 	// Create query engine for TUI aggregate support.
 	// Prefer DuckDB over Parquet when the cache is complete and fresh;
 	// otherwise fall back to SQLite so remote endpoints still work.
-	dbPath := cfg.DatabaseDSN()
 	analyticsDir := cfg.AnalyticsDir()
 	var engine query.Engine
 	staleness := cacheNeedsBuild(dbPath, analyticsDir)
