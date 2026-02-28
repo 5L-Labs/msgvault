@@ -70,6 +70,35 @@ type RemoteConfig struct {
 	AllowInsecure bool   `toml:"allow_insecure"` // Allow HTTP (insecure) for trusted networks
 }
 
+// EncryptionConfig holds encryption-at-rest configuration.
+type EncryptionConfig struct {
+	Enabled  bool   `toml:"enabled"`
+	Provider string `toml:"provider"` // keyring | passphrase | keyfile | env | vault | exec
+
+	Keyfile KeyfileConfig `toml:"keyfile"`
+	Vault   VaultConfig   `toml:"vault"`
+	Exec    ExecConfig    `toml:"exec"`
+}
+
+// KeyfileConfig holds keyfile provider configuration.
+type KeyfileConfig struct {
+	Path string `toml:"path"`
+}
+
+// VaultConfig holds HashiCorp Vault provider configuration.
+type VaultConfig struct {
+	Address    string `toml:"address"`
+	Path       string `toml:"path"`        // KV v2 path
+	Field      string `toml:"field"`       // field name within the secret
+	AuthMethod string `toml:"auth_method"` // token | approle
+	TokenPath  string `toml:"token_path"`
+}
+
+// ExecConfig holds external command provider configuration.
+type ExecConfig struct {
+	Command string `toml:"command"`
+}
+
 // Config represents the msgvault configuration.
 // IdentityConfig holds the user's curated identity addresses.
 type IdentityConfig struct {
@@ -77,17 +106,18 @@ type IdentityConfig struct {
 }
 
 type Config struct {
-	Data      DataConfig        `toml:"data"`
-	Log       LogConfig         `toml:"log"`
-	OAuth     OAuthConfig       `toml:"oauth"`
-	Microsoft MicrosoftConfig   `toml:"microsoft"`
-	Sync      SyncConfig        `toml:"sync"`
-	Chat      ChatConfig        `toml:"chat"`
-	Server    ServerConfig      `toml:"server"`
-	Remote    RemoteConfig      `toml:"remote"`
-	Vector    vector.Config     `toml:"vector"`
-	Identity  IdentityConfig    `toml:"identity"`
-	Accounts  []AccountSchedule `toml:"accounts"`
+	Data       DataConfig        `toml:"data"`
+	Log        LogConfig         `toml:"log"`
+	OAuth      OAuthConfig       `toml:"oauth"`
+	Microsoft  MicrosoftConfig   `toml:"microsoft"`
+	Sync       SyncConfig        `toml:"sync"`
+	Chat       ChatConfig        `toml:"chat"`
+	Server     ServerConfig      `toml:"server"`
+	Remote     RemoteConfig      `toml:"remote"`
+	Vector     vector.Config     `toml:"vector"`
+	Identity   IdentityConfig    `toml:"identity"`
+	Encryption EncryptionConfig  `toml:"encryption"`
+	Accounts   []AccountSchedule `toml:"accounts"`
 
 	// Computed paths (not from config file)
 	HomeDir    string `toml:"-"`

@@ -5,12 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -32,9 +34,10 @@ type Store struct {
 	db            *loggedDB
 	dbPath        string
 	dialect       Dialect
-	readOnly      bool // Opened via OpenReadOnly; skips WAL checkpoint on close
-	fts5Available bool // Whether FTS5 is available for full-text search
+	readOnly      bool   // Opened via OpenReadOnly; skips WAL checkpoint on close
+	fts5Available bool   // Whether FTS5 is available for full-text search
 	closeCleanup  func()
+	encryptionKey []byte // If non-nil, encryption is active (used for file-level encryption)
 }
 
 const defaultSQLiteParams = "?_journal_mode=WAL&_busy_timeout=30000&_synchronous=NORMAL&_foreign_keys=ON"
@@ -277,6 +280,101 @@ func openPostgresDB(dbURL string, readOnly bool) (*sql.DB, func(), error) {
 	return db, cleanup, nil
 }
 
+// encryptedDriverCounter generates unique driver names per OpenEncrypted call.
+// Each encrypted Store registers its own driver instance whose ConnectHook
+// applies the hex key to every pooled connection.
+var encryptedDriverCounter atomic.Uint64
+
+// encryptedSQLiteDSN returns the DSN for an encrypted SQLite (SQLCipher v4
+// compatible) database. Cipher selection (cipher=sqlcipher, legacy=4) is set
+// via DSN parameters; the actual key is applied via PRAGMA hexkey in the
+// driver's ConnectHook (see OpenEncrypted) because the _key DSN param does
+// not support raw hex keys without KDF.
+func encryptedSQLiteDSN(dbPath string) string {
+	return dbPath + defaultSQLiteParams + "&_cipher=sqlcipher&_legacy=4"
+}
+
+// OpenEncrypted opens or creates the SQLite database at the given path with
+// SQLCipher v4-compatible encryption (sqlite3mc + cipher=sqlcipher + legacy=4).
+// The key must be exactly 32 bytes (256-bit) and is applied to every pooled
+// connection via PRAGMA hexkey. The key is also stored on the Store for use
+// with file-level encryption of attachments and tokens. PostgreSQL URLs are
+// not supported — encryption at rest applies to the SQLite backend only.
+func OpenEncrypted(dbPath string, key []byte) (*Store, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("encryption key must be 32 bytes, got %d", len(key))
+	}
+	if isPostgresURL(dbPath) {
+		return nil, fmt.Errorf("encryption at rest is only supported for SQLite databases")
+	}
+
+	// Ensure directory exists (skip for in-memory databases)
+	if dbPath != ":memory:" && !strings.Contains(dbPath, ":memory:") {
+		dir := filepath.Dir(dbPath)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("create db directory: %w", err)
+		}
+	}
+
+	// Register a per-Store driver whose ConnectHook keys every pooled
+	// connection. SECURITY: the key is captured by the closure and never
+	// stringified into a DSN or error message.
+	hexKey := hex.EncodeToString(key)
+	driverName := fmt.Sprintf("sqlite3_enc_%d", encryptedDriverCounter.Add(1))
+	sql.Register(driverName, &sqlite3.SQLiteDriver{
+		ConnectHook: func(c *sqlite3.SQLiteConn) error {
+			if _, err := c.Exec(fmt.Sprintf("PRAGMA hexkey = \"%s\";", hexKey), nil); err != nil {
+				return fmt.Errorf("apply encryption key: %w", err)
+			}
+			return nil
+		},
+	})
+
+	dsn := encryptedSQLiteDSN(dbPath)
+	db, err := sql.Open(driverName, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open encrypted database: %w", err)
+	}
+
+	// Test connection — if the key is wrong, the first SELECT against the
+	// schema fails because SQLCipher cannot decrypt the header.
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		if strings.Contains(err.Error(), "file is not a database") ||
+			strings.Contains(err.Error(), "not a database") {
+			return nil, fmt.Errorf("wrong encryption key or database is not encrypted")
+		}
+		return nil, fmt.Errorf("ping encrypted database: %w", err)
+	}
+	if _, err := db.Exec("SELECT count(*) FROM sqlite_master"); err != nil {
+		_ = db.Close()
+		if strings.Contains(err.Error(), "file is not a database") ||
+			strings.Contains(err.Error(), "not a database") {
+			return nil, fmt.Errorf("wrong encryption key or database is not encrypted")
+		}
+		return nil, fmt.Errorf("verify encryption key: %w", err)
+	}
+
+	if dbPath == ":memory:" || strings.Contains(dbPath, ":memory:") {
+		db.SetMaxOpenConns(1)
+	} else {
+		db.SetMaxOpenConns(4)
+	}
+
+	dialect := &SQLiteDialect{}
+	if err := dialect.InitConn(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init connection: %w", err)
+	}
+
+	return &Store{
+		db:            newLoggedDB(db, dialect.Rebind),
+		dbPath:        dbPath,
+		dialect:       dialect,
+		encryptionKey: key,
+	}, nil
+}
+
 // Close checkpoints the WAL (unless read-only) and closes the database.
 func (s *Store) Close() error {
 	if !s.readOnly {
@@ -509,6 +607,21 @@ func execInChunks[T any](db chunkQuerier, ids []T, prefixArgs []interface{}, que
 // for PostgreSQL.
 func (s *Store) Rebind(query string) string {
 	return s.dialect.Rebind(query)
+}
+
+// EncryptionKey returns a copy of the encryption key, or nil if encryption is not active.
+func (s *Store) EncryptionKey() []byte {
+	if s.encryptionKey == nil {
+		return nil
+	}
+	cp := make([]byte, len(s.encryptionKey))
+	copy(cp, s.encryptionKey)
+	return cp
+}
+
+// IsEncrypted returns whether encryption is active for this store.
+func (s *Store) IsEncrypted() bool {
+	return len(s.encryptionKey) > 0
 }
 
 // FTS5Available returns whether FTS5 full-text search is available.
