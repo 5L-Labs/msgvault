@@ -367,11 +367,13 @@ func OpenEncrypted(dbPath string, key []byte) (*Store, error) {
 		return nil, fmt.Errorf("init connection: %w", err)
 	}
 
+	keyCopy := make([]byte, len(key))
+	copy(keyCopy, key)
 	return &Store{
 		db:            newLoggedDB(db, dialect.Rebind),
 		dbPath:        dbPath,
 		dialect:       dialect,
-		encryptionKey: key,
+		encryptionKey: keyCopy,
 	}, nil
 }
 

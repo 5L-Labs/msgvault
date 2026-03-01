@@ -81,7 +81,7 @@ Remote Mode:
 		} else {
 			// Local mode - use local database
 			dbPath := cfg.DatabaseDSN()
-			s, err := openLocalStore()
+			s, err := openLocalStore(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("open database: %w", err)
 			}

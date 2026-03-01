@@ -351,6 +351,8 @@ func Load(path, homeDir string) (*Config, error) {
 		app.ServiceAccountKey = expandPath(app.ServiceAccountKey)
 		cfg.OAuth.Apps[name] = app
 	}
+	cfg.Encryption.Keyfile.Path = expandPath(cfg.Encryption.Keyfile.Path)
+	cfg.Encryption.Vault.TokenPath = expandPath(cfg.Encryption.Vault.TokenPath)
 
 	// When --config is used, resolve relative paths against the config file's
 	// directory so behavior doesn't depend on the working directory.
@@ -365,6 +367,8 @@ func Load(path, homeDir string) (*Config, error) {
 			app.ServiceAccountKey = resolveRelative(app.ServiceAccountKey, cfg.HomeDir)
 			cfg.OAuth.Apps[name] = app
 		}
+		cfg.Encryption.Keyfile.Path = resolveRelative(cfg.Encryption.Keyfile.Path, cfg.HomeDir)
+		cfg.Encryption.Vault.TokenPath = resolveRelative(cfg.Encryption.Vault.TokenPath, cfg.HomeDir)
 	}
 
 	// Re-apply numeric defaults over any zero-valued vector fields that
