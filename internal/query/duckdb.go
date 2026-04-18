@@ -197,7 +197,7 @@ func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, o
 
 	// Register SQL views over Parquet files for raw SQL access.
 	// Pass the already-probed optionalCols to avoid a redundant schema probe.
-	if err := RegisterViewsWithColumns(db, analyticsDir, engine.optionalCols); err != nil {
+	if err := RegisterViewsWithColumns(db, analyticsDir, engine.optionalCols, engine.parquetEncryptionOpt()); err != nil {
 		log.Printf("[warn] failed to register SQL views: %v", err)
 		// Non-fatal: existing CTE-based queries still work.
 	}
@@ -275,7 +275,7 @@ func (e *DuckDBEngine) parquetPath(table string) string {
 func (e *DuckDBEngine) probeParquetColumns(
 	pathPattern string, hivePartitioning bool,
 ) map[string]bool {
-	return probeColumns(e.db, pathPattern, hivePartitioning)
+	return probeColumns(e.db, pathPattern, hivePartitioning, e.parquetEncryptionOpt())
 }
 
 // hasCol returns true if the named column exists in the Parquet schema for the given table.
@@ -347,7 +347,7 @@ func (e *DuckDBEngine) parquetCTEs() string {
 	if len(msgExtra) > 0 {
 		msgCTE += ", " + strings.Join(msgExtra, ", ")
 	}
-	msgCTE += fmt.Sprintf(" FROM read_parquet('%s', hive_partitioning=true, union_by_name=true)", e.parquetGlob())
+	msgCTE += fmt.Sprintf(" FROM read_parquet('%s', hive_partitioning=true, union_by_name=true%s)", e.parquetGlob(), e.parquetEncryptionOpt())
 
 	// --- participants CTE ---
 	pReplace := []string{
@@ -366,7 +366,7 @@ func (e *DuckDBEngine) parquetCTEs() string {
 	if len(pExtra) > 0 {
 		pCTE += ", " + strings.Join(pExtra, ", ")
 	}
-	pCTE += fmt.Sprintf(" FROM read_parquet('%s')", e.parquetPath("participants"))
+	pCTE += fmt.Sprintf(" FROM read_parquet('%s'%s)", e.parquetPath("participants"), e.parquetEncryptionOpt())
 
 	// --- conversations CTE ---
 	convReplace := []string{
@@ -388,7 +388,7 @@ func (e *DuckDBEngine) parquetCTEs() string {
 	if len(convExtra) > 0 {
 		convCTE += ", " + strings.Join(convExtra, ", ")
 	}
-	convCTE += fmt.Sprintf(" FROM read_parquet('%s')", e.parquetPath("conversations"))
+	convCTE += fmt.Sprintf(" FROM read_parquet('%s'%s)", e.parquetPath("conversations"), e.parquetEncryptionOpt())
 
 	// --- sources CTE ---
 	srcReplace := []string{
@@ -404,8 +404,9 @@ func (e *DuckDBEngine) parquetCTEs() string {
 	if len(srcExtra) > 0 {
 		srcCTE += ", " + strings.Join(srcExtra, ", ")
 	}
-	srcCTE += fmt.Sprintf(" FROM read_parquet('%s')", e.parquetPath("sources"))
+	srcCTE += fmt.Sprintf(" FROM read_parquet('%s'%s)", e.parquetPath("sources"), e.parquetEncryptionOpt())
 
+	encOpt := e.parquetEncryptionOpt()
 	return fmt.Sprintf(`
 		msg AS (
 			%s
@@ -416,7 +417,7 @@ func (e *DuckDBEngine) parquetCTEs() string {
 				CAST(participant_id AS BIGINT) AS participant_id,
 				CAST(recipient_type AS VARCHAR) AS recipient_type,
 				CAST(display_name AS VARCHAR) AS display_name
-			) FROM read_parquet('%s')
+			) FROM read_parquet('%s'%s)
 		),
 		p AS (
 			%s
@@ -425,19 +426,19 @@ func (e *DuckDBEngine) parquetCTEs() string {
 			SELECT * REPLACE (
 				CAST(id AS BIGINT) AS id,
 				CAST(name AS VARCHAR) AS name
-			) FROM read_parquet('%s')
+			) FROM read_parquet('%s'%s)
 		),
 		ml AS (
 			SELECT * REPLACE (
 				CAST(message_id AS BIGINT) AS message_id,
 				CAST(label_id AS BIGINT) AS label_id
-			) FROM read_parquet('%s')
+			) FROM read_parquet('%s'%s)
 		),
 		att AS (
 			SELECT CAST(message_id AS BIGINT) AS message_id,
 				SUM(COALESCE(TRY_CAST(size AS BIGINT), 0)) as attachment_size,
 				COUNT(*) as attachment_count
-			FROM read_parquet('%s')
+			FROM read_parquet('%s'%s)
 			GROUP BY 1
 		),
 		src AS (
@@ -447,11 +448,11 @@ func (e *DuckDBEngine) parquetCTEs() string {
 			%s
 		)
 	`, msgCTE,
-		e.parquetPath("message_recipients"),
+		e.parquetPath("message_recipients"), encOpt,
 		pCTE,
-		e.parquetPath("labels"),
-		e.parquetPath("message_labels"),
-		e.parquetPath("attachments"),
+		e.parquetPath("labels"), encOpt,
+		e.parquetPath("message_labels"), encOpt,
+		e.parquetPath("attachments"), encOpt,
 		srcCTE,
 		convCTE)
 }
