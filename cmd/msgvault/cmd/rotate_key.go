@@ -137,8 +137,20 @@ The old key is no longer valid after rotation.`,
 			fmt.Println("  Database re-keyed successfully")
 		}
 
-		// Delete Parquet cache
-...
+		// Delete Parquet cache (will be rebuilt with new key on next TUI launch)
+		analyticsDir := cfg.AnalyticsDir()
+		if err := os.RemoveAll(analyticsDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to delete Parquet cache: %v\n", err)
+		} else {
+			fmt.Println("  Parquet cache deleted (will rebuild on next TUI launch)")
+		}
+
+		fmt.Printf("New key fingerprint: %s\n", encryption.KeyFingerprint(newKey))
+		fmt.Println("Key rotation complete.")
+		return nil
+	},
+}
+
 // rekeyDatabase changes the encryption key on a SQLCipher database by exporting
 // to a new encrypted database at dstPath. It does NOT swap the files.
 func rekeyDatabase(dbPath, dstPath string, oldKey, newKey []byte) error {
