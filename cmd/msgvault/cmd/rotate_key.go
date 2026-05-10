@@ -1,13 +1,11 @@
 package cmd
 
 import (
-	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/spf13/cobra"
@@ -151,51 +149,31 @@ The old key is no longer valid after rotation.`,
 	},
 }
 
-// rekeyDatabase changes the encryption key on a SQLCipher database by exporting
-// to a new encrypted database at dstPath. It does NOT swap the files.
+// rekeyDatabase changes the encryption key on a SQLCipher database by copying
+// the file to dstPath and then rekeying the copy in place via PRAGMA hexrekey.
+// It does NOT swap the files; the caller is responsible for the atomic rename
+// once the new key has been persisted to the configured key provider.
 func rekeyDatabase(dbPath, dstPath string, oldKey, newKey []byte) error {
-	os.Remove(dstPath) // Clean up any failed attempt
-	os.Remove(dstPath + "-wal")
-	os.Remove(dstPath + "-shm")
+	_ = os.Remove(dstPath)
+	_ = os.Remove(dstPath + "-wal")
+	_ = os.Remove(dstPath + "-shm")
 
-	oldHex := hex.EncodeToString(oldKey)
-	dsn := fmt.Sprintf("%s?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=ON&_pragma_key=x'%s'", dbPath, oldHex)
-	db, err := sql.Open("sqlite3", dsn)
+	if err := copyFile(dbPath, dstPath); err != nil {
+		return fmt.Errorf("copy database: %w", err)
+	}
+
+	db, err := encryption.OpenSQLCipherDB(dstPath, oldKey, "&_foreign_keys=ON")
 	if err != nil {
-		return fmt.Errorf("open database: %w", err)
+		_ = os.Remove(dstPath)
+		return err
 	}
 	defer db.Close()
 
-	if err := db.Ping(); err != nil {
-		return fmt.Errorf("cannot read database (wrong key?): %w", err)
-	}
-
-	// Attach the new database with the new key
 	newHex := hex.EncodeToString(newKey)
-	attachSQL := fmt.Sprintf("ATTACH DATABASE '%s' AS new_db KEY \"x'%s'\"",
-		strings.ReplaceAll(dstPath, "'", "''"), newHex)
-	if _, err := db.Exec(attachSQL); err != nil {
-		return fmt.Errorf("attach new database: %w", err)
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA hexrekey = "%s";`, newHex)); err != nil {
+		_ = os.Remove(dstPath)
+		return fmt.Errorf("apply hexrekey: %w", err)
 	}
-
-	// Export all data to the new database
-	if _, err := db.Exec("SELECT sqlcipher_export('new_db')"); err != nil {
-		os.Remove(dstPath)
-		return fmt.Errorf("sqlcipher_export: %w", err)
-	}
-
-	// Copy WAL mode
-	if _, err := db.Exec("PRAGMA new_db.journal_mode = WAL"); err != nil {
-		logger.Warn("failed to set WAL on new database", "err", err)
-	}
-
-	// Detach
-	if _, err := db.Exec("DETACH DATABASE new_db"); err != nil {
-		os.Remove(dstPath)
-		return fmt.Errorf("detach new database: %w", err)
-	}
-	db.Close()
-
 	return nil
 }
 

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/csv"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -148,17 +147,22 @@ func buildCache(dbPath, analyticsDir string, fullRebuild bool) (*buildResult, er
 	// Use direct SQLite to check for new messages (fast, uses indexes)
 	// DuckDB's sqlite extension doesn't use SQLite indexes, so this query
 	// would scan the entire table if we used DuckDB.
-	sqliteDSN := dbPath + "?mode=ro"
+	var sqliteDB *sql.DB
 	if cfg != nil && cfg.Encryption.Enabled {
 		key, err := getEncryptionKey()
 		if err != nil {
 			return nil, fmt.Errorf("get encryption key for cache build: %w", err)
 		}
-		sqliteDSN += "&_pragma_key=x'" + hex.EncodeToString(key) + "'"
-	}
-	sqliteDB, err := sql.Open("sqlite3", sqliteDSN)
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite for max id check: %w", err)
+		sqliteDB, err = encryption.OpenSQLCipherDB(dbPath, key, "&mode=ro")
+		if err != nil {
+			return nil, fmt.Errorf("open encrypted sqlite for max id check: %w", err)
+		}
+	} else {
+		var err error
+		sqliteDB, err = sql.Open("sqlite3", dbPath+"?mode=ro")
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite for max id check: %w", err)
+		}
 	}
 
 	var maxMessageID sql.NullInt64
@@ -721,20 +725,25 @@ func setupSQLiteSource(duckDB *sql.DB, dbPath string) (cleanup func(), err error
 		return nil, err
 	}
 
-	// Build SQLite DSN with encryption key if needed
-	sqliteDSN := dbPath + "?mode=ro"
+	// Open SQLite (with optional SQLCipher decryption) for CSV export
+	var sqliteDB *sql.DB
 	if encrypted {
 		key, keyErr := getEncryptionKey()
 		if keyErr != nil {
-			os.RemoveAll(tmpDir)
+			_ = os.RemoveAll(tmpDir)
 			return nil, fmt.Errorf("get encryption key for CSV export: %w", keyErr)
 		}
-		sqliteDSN += "&_pragma_key=x'" + hex.EncodeToString(key) + "'"
-	}
-	sqliteDB, err := sql.Open("sqlite3", sqliteDSN)
-	if err != nil {
-		_ = os.RemoveAll(tmpDir)
-		return nil, fmt.Errorf("open sqlite for CSV export: %w", err)
+		sqliteDB, err = encryption.OpenSQLCipherDB(dbPath, key, "&mode=ro")
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, fmt.Errorf("open encrypted sqlite for CSV export: %w", err)
+		}
+	} else {
+		sqliteDB, err = sql.Open("sqlite3", dbPath+"?mode=ro")
+		if err != nil {
+			_ = os.RemoveAll(tmpDir)
+			return nil, fmt.Errorf("open sqlite for CSV export: %w", err)
+		}
 	}
 
 	// Tables and the SELECT queries to export them.

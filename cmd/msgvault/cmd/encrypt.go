@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/spf13/cobra"
@@ -164,123 +163,52 @@ the SQLite database to its original unencrypted state.`,
 	},
 }
 
-// encryptDatabase migrates an unencrypted SQLite database to SQLCipher.
-// Uses sqlcipher_export() to copy all data to an encrypted database, then swaps files.
+// encryptDatabase encrypts an existing plaintext SQLite database in place
+// using sqlite3mc's PRAGMA hexrekey. The database file is rewritten with
+// SQLCipher v4-compatible encryption applied; no temporary file or attach
+// step is required.
 func encryptDatabase(dbPath string, key []byte) error {
-	encryptedPath := dbPath + ".encrypted"
-
-	// Remove any leftover temp file from a previous failed attempt
-	os.Remove(encryptedPath)
-
-	// Open the unencrypted DB (no key)
 	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
 	if err != nil {
 		return fmt.Errorf("open unencrypted db: %w", err)
 	}
+	db.SetMaxOpenConns(1)
 	defer db.Close()
 
-	// Verify we can read it (it should be unencrypted)
 	if err := db.Ping(); err != nil {
 		return fmt.Errorf("cannot read database (already encrypted?): %w", err)
 	}
 
-	// Attach the encrypted target with the key
+	// Configure the SQLCipher v4 cipher BEFORE issuing rekey so the rewrite
+	// uses the right scheme. cipher → legacy → hexrekey is the same order
+	// OpenSQLCipherDB applies for opening, just with rekey instead of key.
+	if _, err := db.Exec("PRAGMA cipher = sqlcipher;"); err != nil {
+		return fmt.Errorf("set cipher: %w", err)
+	}
+	if _, err := db.Exec("PRAGMA legacy = 4;"); err != nil {
+		return fmt.Errorf("set legacy: %w", err)
+	}
 	hexKey := hex.EncodeToString(key)
-	attachSQL := fmt.Sprintf("ATTACH DATABASE '%s' AS encrypted KEY \"x'%s'\"",
-		strings.ReplaceAll(encryptedPath, "'", "''"), hexKey)
-	if _, err := db.Exec(attachSQL); err != nil {
-		return fmt.Errorf("attach encrypted db: %w", err)
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA hexrekey = "%s";`, hexKey)); err != nil {
+		return fmt.Errorf("apply hexrekey to encrypt: %w", err)
 	}
-
-	// Export all data to the encrypted database
-	if _, err := db.Exec("SELECT sqlcipher_export('encrypted')"); err != nil {
-		os.Remove(encryptedPath)
-		return fmt.Errorf("sqlcipher_export: %w", err)
-	}
-
-	// Copy WAL mode and other pragmas to the encrypted db
-	if _, err := db.Exec("PRAGMA encrypted.journal_mode = WAL"); err != nil {
-		// Non-fatal: WAL will be set on next open via DSN params
-		logger.Warn("failed to set WAL on encrypted db", "err", err)
-	}
-
-	// Detach
-	if _, err := db.Exec("DETACH DATABASE encrypted"); err != nil {
-		os.Remove(encryptedPath)
-		return fmt.Errorf("detach encrypted db: %w", err)
-	}
-	db.Close()
-
-	// Swap files: rename encrypted → original
-	// Remove WAL/SHM files first (they belong to the old unencrypted DB)
-	os.Remove(dbPath + "-wal")
-	os.Remove(dbPath + "-shm")
-	if err := os.Rename(encryptedPath, dbPath); err != nil {
-		return fmt.Errorf("swap encrypted db: %w", err)
-	}
-	// Clean up any WAL/SHM from the encrypted temp
-	os.Remove(encryptedPath + "-wal")
-	os.Remove(encryptedPath + "-shm")
-
 	return nil
 }
 
-// decryptDatabase migrates a SQLCipher-encrypted database to unencrypted SQLite.
-// Uses sqlcipher_export() to copy all data to a plaintext database, then swaps files.
+// decryptDatabase decrypts an existing SQLCipher-encrypted SQLite database
+// in place using PRAGMA rekey with an empty value. The database file is
+// rewritten as plaintext.
 func decryptDatabase(dbPath string, key []byte) error {
-	plainPath := dbPath + ".decrypted"
-
-	// Remove any leftover temp file from a previous failed attempt
-	os.Remove(plainPath)
-
-	// Open the encrypted DB with key
-	hexKey := hex.EncodeToString(key)
-	dsn := fmt.Sprintf("%s?_journal_mode=WAL&_busy_timeout=5000&_pragma_key=x'%s'", dbPath, hexKey)
-	db, err := sql.Open("sqlite3", dsn)
+	db, err := encryption.OpenSQLCipherDB(dbPath, key, "")
 	if err != nil {
 		return fmt.Errorf("open encrypted db: %w", err)
 	}
 	defer db.Close()
 
-	// Verify we can read it with the key
-	if err := db.Ping(); err != nil {
-		return fmt.Errorf("cannot read database (wrong key?): %w", err)
+	// An empty rekey strips encryption.
+	if _, err := db.Exec(`PRAGMA rekey = "";`); err != nil {
+		return fmt.Errorf("apply empty rekey to decrypt: %w", err)
 	}
-
-	// Attach the plaintext target (empty key = no encryption)
-	attachSQL := fmt.Sprintf("ATTACH DATABASE '%s' AS plaintext KEY ''",
-		strings.ReplaceAll(plainPath, "'", "''"))
-	if _, err := db.Exec(attachSQL); err != nil {
-		return fmt.Errorf("attach plaintext db: %w", err)
-	}
-
-	// Export all data to the plaintext database
-	if _, err := db.Exec("SELECT sqlcipher_export('plaintext')"); err != nil {
-		os.Remove(plainPath)
-		return fmt.Errorf("sqlcipher_export: %w", err)
-	}
-
-	// Copy WAL mode
-	if _, err := db.Exec("PRAGMA plaintext.journal_mode = WAL"); err != nil {
-		logger.Warn("failed to set WAL on plaintext db", "err", err)
-	}
-
-	// Detach
-	if _, err := db.Exec("DETACH DATABASE plaintext"); err != nil {
-		os.Remove(plainPath)
-		return fmt.Errorf("detach plaintext db: %w", err)
-	}
-	db.Close()
-
-	// Swap files
-	os.Remove(dbPath + "-wal")
-	os.Remove(dbPath + "-shm")
-	if err := os.Rename(plainPath, dbPath); err != nil {
-		return fmt.Errorf("swap decrypted db: %w", err)
-	}
-	os.Remove(plainPath + "-wal")
-	os.Remove(plainPath + "-shm")
-
 	return nil
 }
 
