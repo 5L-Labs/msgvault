@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/spf13/cobra"
@@ -149,10 +151,16 @@ The old key is no longer valid after rotation.`,
 	},
 }
 
-// rekeyDatabase changes the encryption key on a SQLCipher database by copying
-// the file to dstPath and then rekeying the copy in place via PRAGMA hexrekey.
-// It does NOT swap the files; the caller is responsible for the atomic rename
-// once the new key has been persisted to the configured key provider.
+// rekeyDatabase changes the encryption key on a SQLCipher database by
+// copying the file to dstPath and then rekeying the copy in place via
+// PRAGMA rekey. It does NOT swap the files; the caller is responsible for
+// the atomic rename once the new key has been persisted to the configured
+// key provider.
+//
+// Open uses DELETE journal mode (SQLCipher rejects rekey under WAL) and
+// the same cipher params (cipher=sqlcipher, legacy=4, kdf_iter=0) as
+// store.OpenEncrypted so the resulting file remains readable by the
+// existing open path.
 func rekeyDatabase(dbPath, dstPath string, oldKey, newKey []byte) error {
 	_ = os.Remove(dstPath)
 	_ = os.Remove(dstPath + "-wal")
@@ -162,17 +170,29 @@ func rekeyDatabase(dbPath, dstPath string, oldKey, newKey []byte) error {
 		return fmt.Errorf("copy database: %w", err)
 	}
 
-	db, err := encryption.OpenSQLCipherDB(dstPath, oldKey, "&_foreign_keys=ON")
+	oldHex := hex.EncodeToString(oldKey)
+	dsn := dstPath + "?_journal_mode=DELETE&_busy_timeout=5000&_foreign_keys=ON" +
+		"&_cipher=sqlcipher&_legacy=4&_kdf_iter=0&_key=" + oldHex
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		_ = os.Remove(dstPath)
-		return err
+		return fmt.Errorf("open encrypted db: %w", err)
 	}
+	db.SetMaxOpenConns(1)
 	defer db.Close()
 
-	newHex := hex.EncodeToString(newKey)
-	if _, err := db.Exec(fmt.Sprintf(`PRAGMA hexrekey = "%s";`, newHex)); err != nil {
+	if _, err := db.Exec("SELECT count(*) FROM sqlite_master"); err != nil {
 		_ = os.Remove(dstPath)
-		return fmt.Errorf("apply hexrekey: %w", err)
+		if strings.Contains(err.Error(), "not a database") {
+			return fmt.Errorf("wrong encryption key or database is not encrypted")
+		}
+		return fmt.Errorf("verify encryption key: %w", err)
+	}
+
+	newHex := hex.EncodeToString(newKey)
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA rekey = "%s";`, newHex)); err != nil {
+		_ = os.Remove(dstPath)
+		return fmt.Errorf("apply rekey: %w", err)
 	}
 	return nil
 }

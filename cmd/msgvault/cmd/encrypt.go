@@ -12,6 +12,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/spf13/cobra"
 	"github.com/wesm/msgvault/internal/encryption"
+	"github.com/wesm/msgvault/internal/fileutil"
 )
 
 var encryptCmd = &cobra.Command{
@@ -163,12 +164,81 @@ the SQLite database to its original unencrypted state.`,
 	},
 }
 
-// encryptDatabase encrypts an existing plaintext SQLite database in place
-// using sqlite3mc's PRAGMA hexrekey. The database file is rewritten with
-// SQLCipher v4-compatible encryption applied; no temporary file or attach
-// step is required.
+// encryptDatabase encrypts a plaintext SQLite database into a SQLCipher v4
+// file. To preserve atomicity, the original is copied to a temp sibling
+// (dbPath + ".encrypted"), the cipher is applied to the copy via PRAGMA
+// hexrekey, and the result is atomically swapped into place. If anything
+// fails before the swap, the temp file is removed and the original is left
+// untouched.
 func encryptDatabase(dbPath string, key []byte) error {
-	db, err := sql.Open("sqlite3", dbPath+"?_journal_mode=WAL&_busy_timeout=5000")
+	tmpPath := dbPath + ".encrypted"
+
+	// Clean up any leftover temp from a previous failed run.
+	_ = os.Remove(tmpPath)
+	_ = os.Remove(tmpPath + "-wal")
+	_ = os.Remove(tmpPath + "-shm")
+
+	if err := copyFile(dbPath, tmpPath); err != nil {
+		return fmt.Errorf("copy database to temp: %w", err)
+	}
+
+	if err := rekeyToEncrypted(tmpPath, key); err != nil {
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath + "-wal")
+		_ = os.Remove(tmpPath + "-shm")
+		return err
+	}
+
+	// Atomic swap: only after this point is the original replaced.
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	if err := fileutil.AtomicRename(tmpPath, dbPath); err != nil {
+		return fmt.Errorf("swap encrypted db into place: %w "+
+			"(your encrypted database is at %s)", err, tmpPath)
+	}
+	return nil
+}
+
+// decryptDatabase decrypts a SQLCipher-encrypted SQLite database. Same
+// safety pattern as encryptDatabase: copy → rekey-to-empty → atomic swap.
+// The original encrypted file is preserved if any step fails.
+func decryptDatabase(dbPath string, key []byte) error {
+	tmpPath := dbPath + ".decrypted"
+
+	_ = os.Remove(tmpPath)
+	_ = os.Remove(tmpPath + "-wal")
+	_ = os.Remove(tmpPath + "-shm")
+
+	if err := copyFile(dbPath, tmpPath); err != nil {
+		return fmt.Errorf("copy database to temp: %w", err)
+	}
+
+	if err := rekeyToPlaintext(tmpPath, key); err != nil {
+		_ = os.Remove(tmpPath)
+		_ = os.Remove(tmpPath + "-wal")
+		_ = os.Remove(tmpPath + "-shm")
+		return err
+	}
+
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+	if err := fileutil.AtomicRename(tmpPath, dbPath); err != nil {
+		return fmt.Errorf("swap decrypted db into place: %w "+
+			"(your decrypted database is at %s)", err, tmpPath)
+	}
+	return nil
+}
+
+// rekeyToEncrypted opens an unencrypted SQLite file and applies SQLCipher
+// v4 encryption via PRAGMA rekey. SQLCipher rejects rekey under WAL
+// journal mode, so the file is opened in DELETE mode (which also drains
+// any leftover WAL from the source). The cipher params (cipher, legacy,
+// kdf_iter=0) match OpenEncrypted exactly so the resulting file is
+// readable by the same DSN that OpenEncrypted constructs. The file is
+// rewritten in place; the caller handles the copy/swap that gives atomic
+// semantics.
+func rekeyToEncrypted(path string, key []byte) error {
+	db, err := sql.Open("sqlite3", path+"?_journal_mode=DELETE&_busy_timeout=5000")
 	if err != nil {
 		return fmt.Errorf("open unencrypted db: %w", err)
 	}
@@ -178,34 +248,39 @@ func encryptDatabase(dbPath string, key []byte) error {
 	if err := db.Ping(); err != nil {
 		return fmt.Errorf("cannot read database (already encrypted?): %w", err)
 	}
-
-	// Configure the SQLCipher v4 cipher BEFORE issuing rekey so the rewrite
-	// uses the right scheme. cipher → legacy → hexrekey is the same order
-	// OpenSQLCipherDB applies for opening, just with rekey instead of key.
 	if _, err := db.Exec("PRAGMA cipher = sqlcipher;"); err != nil {
 		return fmt.Errorf("set cipher: %w", err)
 	}
 	if _, err := db.Exec("PRAGMA legacy = 4;"); err != nil {
 		return fmt.Errorf("set legacy: %w", err)
 	}
+	// kdf_iter=0 must be set BEFORE rekey so the hex-string key is used
+	// directly without PBKDF2. This matches the open path, which sets
+	// kdf_iter=0 in the DSN before _key.
+	if _, err := db.Exec("PRAGMA kdf_iter = 0;"); err != nil {
+		return fmt.Errorf("set kdf_iter: %w", err)
+	}
 	hexKey := hex.EncodeToString(key)
-	if _, err := db.Exec(fmt.Sprintf(`PRAGMA hexrekey = "%s";`, hexKey)); err != nil {
-		return fmt.Errorf("apply hexrekey to encrypt: %w", err)
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA rekey = "%s";`, hexKey)); err != nil {
+		return fmt.Errorf("apply rekey to encrypt: %w", err)
 	}
 	return nil
 }
 
-// decryptDatabase decrypts an existing SQLCipher-encrypted SQLite database
-// in place using PRAGMA rekey with an empty value. The database file is
-// rewritten as plaintext.
-func decryptDatabase(dbPath string, key []byte) error {
-	db, err := encryption.OpenSQLCipherDB(dbPath, key, "")
+// rekeyToPlaintext opens a SQLCipher-encrypted SQLite file and strips the
+// cipher via PRAGMA rekey with an empty value. SQLCipher rejects rekey in
+// WAL mode, so the file is opened in DELETE mode. The file is rewritten
+// in place; the caller handles the copy/swap.
+func rekeyToPlaintext(path string, key []byte) error {
+	hexKey := hex.EncodeToString(key)
+	dsn := path + "?_journal_mode=DELETE&_busy_timeout=5000" +
+		"&_cipher=sqlcipher&_legacy=4&_kdf_iter=0&_key=" + hexKey
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return fmt.Errorf("open encrypted db: %w", err)
 	}
+	db.SetMaxOpenConns(1)
 	defer db.Close()
-
-	// An empty rekey strips encryption.
 	if _, err := db.Exec(`PRAGMA rekey = "";`); err != nil {
 		return fmt.Errorf("apply empty rekey to decrypt: %w", err)
 	}
