@@ -119,13 +119,82 @@ msgvault key fingerprint
 # SHA-256: a1b2c3d4e5f6a7b8
 ```
 
+## Migrating an Encrypted Archive Between Machines
+
+The encrypted `msgvault.db` file is platform-independent — it is standard
+SQLCipher page format, so the same file opens on macOS, Linux, and Windows.
+Migration is therefore: **copy the database file, then move the key.**
+
+The encryption key is *not* stored inside the database, and the OS keyring is
+scoped by the database's absolute path (e.g. `~/.msgvault/msgvault.db`), which
+differs per machine. Never copy raw keychain entries between machines — always
+go through `key export` / `key import`, which re-scopes the key under the
+destination machine's path.
+
+A single 256-bit key covers both the SQLCipher database and the Parquet
+analytics cache, so one exported key is all you need.
+
+### macOS → Linux walkthrough
+
+```bash
+# --- on macOS (source) ---
+msgvault key export --out msgvault-key.txt        # reads from macOS Keychain
+# securely transfer msgvault.db and msgvault-key.txt to the Linux machine
+# (e.g. scp over SSH); treat the key file like a password
+
+# --- on Linux (target) ---
+mkdir -p ~/.msgvault
+cp /path/to/transferred/msgvault.db ~/.msgvault/msgvault.db
+msgvault key import --from msgvault-key.txt        # stores key, enables encryption
+rm -rf ~/.msgvault/analytics/                       # drop cache; rebuilt on next TUI launch
+shred -u msgvault-key.txt                           # destroy the transit copy
+```
+
+`key import` writes the key using the configured provider (default: OS keyring),
+re-scopes it under the local database path, and sets `enabled = true` in the
+local `config.toml`.
+
+Verify both machines share the same key:
+
+```bash
+msgvault key fingerprint   # run on both; the fingerprints must match
+```
+
+### Headless Linux servers (NAS / no desktop keyring)
+
+Server and container deployments usually have no Secret Service / D-Bus
+keyring, so the default `keyring` provider will fail. Import into a file-based
+provider instead:
+
+```bash
+msgvault key import --from msgvault-key.txt \
+  --provider keyfile --keyfile-path /run/secrets/msgvault-key
+```
+
+Or use the `env` / `exec` providers (see [Key Providers](#key-providers)) to
+pull the key from an environment variable or a secrets manager at runtime.
+
+### Notes
+
+- **Do not copy `config.toml` wholesale** — data paths differ per machine.
+- **Rebuild the Parquet cache** on the target rather than copying it; deleting
+  `~/.msgvault/analytics/` and relaunching the TUI is simpler and cheap.
+
 ## How It Works
 
 ### Database encryption (SQLCipher)
 
-msgvault uses [SQLCipher](https://www.zetetic.net/sqlcipher/) via the `mutecomm/go-sqlcipher/v4` driver — a drop-in replacement for `mattn/go-sqlite3` that adds transparent AES-256-CBC encryption of every database page.
+msgvault uses [SQLCipher](https://www.zetetic.net/sqlcipher/)-compatible
+encryption via the [SQLite3MultipleCiphers](https://utelle.github.io/SQLite3MultipleCiphers/)
+(`sqlite3mc`) fork of `mattn/go-sqlite3`, applied through a `go.mod` replace
+directive. It bundles its own SQLite and adds transparent AES-256-CBC
+encryption of every database page.
 
-- The key is passed via `_pragma_key` in the DSN on every connection open.
+- The 32-byte key is passed in the DSN as a SQLite blob literal
+  (`_key=x'<hex>'`) alongside `_cipher=sqlcipher&_legacy=4`, which tells the
+  cipher to use the raw bytes directly without PBKDF2 stretching. This matches
+  the on-disk format produced by the older `mutecomm/go-sqlcipher` driver, so
+  databases written before the fork switch stay readable.
 - FTS5 full-text search works unchanged (encryption is below the SQL layer).
 - HMAC per page provides tamper detection.
 
