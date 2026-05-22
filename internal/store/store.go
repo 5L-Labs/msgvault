@@ -20,16 +20,19 @@ import (
 )
 
 // encryptedDSNSuffix builds the DSN tail that selects SQLCipher v4 cipher
-// mode and applies the raw 32-byte key without KDF stretching. The driver
-// emits these as PRAGMAs in cipher → legacy → kdf_iter → key order BEFORE
-// any other auto PRAGMA, so the encrypted header is read/written correctly
-// from the very first operation. SECURITY: the returned string contains the
-// hex key — never log it.
+// mode and applies the raw 32-byte key as a SQLite blob literal. SQLCipher
+// (and sqlite3mc in cipher=sqlcipher mode) recognise the `x'<hex>'` pattern
+// inside a key string as a request to use the bytes directly without PBKDF2
+// — this is the same wire format that the previous mutecomm/go-sqlcipher
+// driver used, so existing on-disk databases stay readable. The driver
+// emits cipher → legacy → key as PRAGMAs before any other auto PRAGMA, so
+// the encrypted header is read/written correctly from the first operation.
+//
+// SECURITY: the returned string contains the hex key — never log it.
 func encryptedDSNSuffix(key []byte) string {
-	separator := "?"
-	return separator + "_journal_mode=WAL&_busy_timeout=30000&_synchronous=NORMAL" +
-		"&_foreign_keys=ON&_cipher=sqlcipher&_legacy=4&_kdf_iter=0" +
-		"&_key=" + hex.EncodeToString(key)
+	return "?_journal_mode=WAL&_busy_timeout=30000&_synchronous=NORMAL" +
+		"&_foreign_keys=ON&_cipher=sqlcipher&_legacy=4" +
+		"&_key=x'" + hex.EncodeToString(key) + "'"
 }
 
 //go:embed schema.sql schema_sqlite.sql schema_pg.sql

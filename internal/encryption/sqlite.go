@@ -13,8 +13,11 @@ import (
 )
 
 // OpenSQLCipherDB opens a *sql.DB at dbPath using sqlite3mc with SQLCipher
-// v4-compatible encryption. The 32-byte key is supplied via DSN as a hex
-// string with kdf_iter=0 (no stretching) so the cipher uses the raw bytes.
+// v4-compatible encryption. The 32-byte key is supplied via DSN as a SQLite
+// blob literal (`x'<hex>'`); SQLCipher recognises that pattern as a request
+// to use the bytes directly without PBKDF2 — the same wire format the
+// previous mutecomm/go-sqlcipher driver produced, so existing on-disk
+// databases stay readable.
 //
 // All cipher params are in the DSN so they apply BEFORE the driver's
 // implicit busy_timeout PRAGMA, which would otherwise error on an already-
@@ -29,7 +32,7 @@ func OpenSQLCipherDB(dbPath string, key []byte, extraParams string) (*sql.DB, er
 
 	hexKey := hex.EncodeToString(key)
 	dsn := dbPath + "?_journal_mode=WAL&_busy_timeout=5000&_cipher=sqlcipher" +
-		"&_legacy=4&_kdf_iter=0&_key=" + hexKey + extraParams
+		"&_legacy=4&_key=x'" + hexKey + "'" + extraParams
 
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {

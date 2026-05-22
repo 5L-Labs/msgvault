@@ -230,13 +230,14 @@ func decryptDatabase(dbPath string, key []byte) error {
 }
 
 // rekeyToEncrypted opens an unencrypted SQLite file and applies SQLCipher
-// v4 encryption via PRAGMA rekey. SQLCipher rejects rekey under WAL
-// journal mode, so the file is opened in DELETE mode (which also drains
-// any leftover WAL from the source). The cipher params (cipher, legacy,
-// kdf_iter=0) match OpenEncrypted exactly so the resulting file is
-// readable by the same DSN that OpenEncrypted constructs. The file is
-// rewritten in place; the caller handles the copy/swap that gives atomic
-// semantics.
+// v4 encryption via PRAGMA rekey using a blob-literal key. SQLCipher
+// recognises the `x'<hex>'` pattern as a request to use the bytes
+// directly without PBKDF2, matching the wire format produced by the
+// previous mutecomm/go-sqlcipher driver and the format read by
+// OpenEncrypted. SQLCipher rejects rekey in WAL mode, so the file is
+// opened in DELETE journal mode (which also drains any leftover WAL).
+// Rewrite happens in place; the caller handles the copy/swap that gives
+// atomic semantics.
 func rekeyToEncrypted(path string, key []byte) error {
 	db, err := sql.Open("sqlite3", path+"?_journal_mode=DELETE&_busy_timeout=5000")
 	if err != nil {
@@ -254,14 +255,8 @@ func rekeyToEncrypted(path string, key []byte) error {
 	if _, err := db.Exec("PRAGMA legacy = 4;"); err != nil {
 		return fmt.Errorf("set legacy: %w", err)
 	}
-	// kdf_iter=0 must be set BEFORE rekey so the hex-string key is used
-	// directly without PBKDF2. This matches the open path, which sets
-	// kdf_iter=0 in the DSN before _key.
-	if _, err := db.Exec("PRAGMA kdf_iter = 0;"); err != nil {
-		return fmt.Errorf("set kdf_iter: %w", err)
-	}
 	hexKey := hex.EncodeToString(key)
-	if _, err := db.Exec(fmt.Sprintf(`PRAGMA rekey = "%s";`, hexKey)); err != nil {
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA rekey = "x'%s'";`, hexKey)); err != nil {
 		return fmt.Errorf("apply rekey to encrypt: %w", err)
 	}
 	return nil
@@ -269,12 +264,13 @@ func rekeyToEncrypted(path string, key []byte) error {
 
 // rekeyToPlaintext opens a SQLCipher-encrypted SQLite file and strips the
 // cipher via PRAGMA rekey with an empty value. SQLCipher rejects rekey in
-// WAL mode, so the file is opened in DELETE mode. The file is rewritten
-// in place; the caller handles the copy/swap.
+// WAL mode, so the file is opened in DELETE mode. The key is supplied as
+// a blob literal (`x'<hex>'`) for compatibility with the existing on-disk
+// format. Rewrite happens in place; the caller handles the copy/swap.
 func rekeyToPlaintext(path string, key []byte) error {
 	hexKey := hex.EncodeToString(key)
 	dsn := path + "?_journal_mode=DELETE&_busy_timeout=5000" +
-		"&_cipher=sqlcipher&_legacy=4&_kdf_iter=0&_key=" + hexKey
+		"&_cipher=sqlcipher&_legacy=4&_key=x'" + hexKey + "'"
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return fmt.Errorf("open encrypted db: %w", err)

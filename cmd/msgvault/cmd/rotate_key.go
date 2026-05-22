@@ -158,9 +158,9 @@ The old key is no longer valid after rotation.`,
 // key provider.
 //
 // Open uses DELETE journal mode (SQLCipher rejects rekey under WAL) and
-// the same cipher params (cipher=sqlcipher, legacy=4, kdf_iter=0) as
-// store.OpenEncrypted so the resulting file remains readable by the
-// existing open path.
+// the same cipher params (cipher=sqlcipher, legacy=4) and blob-literal
+// key format as store.OpenEncrypted so the resulting file remains
+// readable by the existing open path.
 func rekeyDatabase(dbPath, dstPath string, oldKey, newKey []byte) error {
 	_ = os.Remove(dstPath)
 	_ = os.Remove(dstPath + "-wal")
@@ -172,7 +172,7 @@ func rekeyDatabase(dbPath, dstPath string, oldKey, newKey []byte) error {
 
 	oldHex := hex.EncodeToString(oldKey)
 	dsn := dstPath + "?_journal_mode=DELETE&_busy_timeout=5000&_foreign_keys=ON" +
-		"&_cipher=sqlcipher&_legacy=4&_kdf_iter=0&_key=" + oldHex
+		"&_cipher=sqlcipher&_legacy=4&_key=x'" + oldHex + "'"
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		_ = os.Remove(dstPath)
@@ -190,7 +190,7 @@ func rekeyDatabase(dbPath, dstPath string, oldKey, newKey []byte) error {
 	}
 
 	newHex := hex.EncodeToString(newKey)
-	if _, err := db.Exec(fmt.Sprintf(`PRAGMA rekey = "%s";`, newHex)); err != nil {
+	if _, err := db.Exec(fmt.Sprintf(`PRAGMA rekey = "x'%s'";`, newHex)); err != nil {
 		_ = os.Remove(dstPath)
 		return fmt.Errorf("apply rekey: %w", err)
 	}
