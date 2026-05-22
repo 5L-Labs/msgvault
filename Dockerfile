@@ -24,8 +24,14 @@ ARG COMMIT=unknown
 ARG BUILD_DATE=unknown
 
 # Note: Module path must match go.mod (github.com/wesm/msgvault)
-RUN CGO_ENABLED=1 CGO_CFLAGS="-DSQLITE_ENABLE_FTS5" go build \
-    -tags fts5 \
+#
+# Build tags must match the Makefile's BUILD_TAGS (fts5 sqlite_vec).
+# Encryption-at-rest comes from the SQLite3MultipleCiphers fork of
+# mattn/go-sqlite3 (wired via a go.mod replace directive); it bundles its
+# own SQLite 3.51 with SQLCipher v4 wire compatibility, so no extra
+# CGO_CFLAGS are needed and sqlite-vec works alongside encryption.
+RUN CGO_ENABLED=1 go build \
+    -tags "fts5 sqlite_vec" \
     -trimpath \
     -ldflags="-s -w \
         -X github.com/wesm/msgvault/cmd/msgvault/cmd.Version=${VERSION} \
