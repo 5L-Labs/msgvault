@@ -45,3 +45,7 @@ result
 
 # Claude Code
 .claude/
+
+# msgvault MCP deployment — host-local secrets
+deploy/mcp/htpasswd
+deploy/mcp/certs/
