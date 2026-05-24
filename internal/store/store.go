@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -17,6 +18,22 @@ import (
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/mattn/go-sqlite3"
 )
+
+// encryptedDSNSuffix builds the DSN tail that selects SQLCipher v4 cipher
+// mode and applies the raw 32-byte key as a SQLite blob literal. SQLCipher
+// (and sqlite3mc in cipher=sqlcipher mode) recognise the `x'<hex>'` pattern
+// inside a key string as a request to use the bytes directly without PBKDF2
+// — this is the same wire format that the previous mutecomm/go-sqlcipher
+// driver used, so existing on-disk databases stay readable. The driver
+// emits cipher → legacy → key as PRAGMAs before any other auto PRAGMA, so
+// the encrypted header is read/written correctly from the first operation.
+//
+// SECURITY: the returned string contains the hex key — never log it.
+func encryptedDSNSuffix(key []byte) string {
+	return "?_journal_mode=WAL&_busy_timeout=30000&_synchronous=NORMAL" +
+		"&_foreign_keys=ON&_cipher=sqlcipher&_legacy=4" +
+		"&_key=x'" + hex.EncodeToString(key) + "'"
+}
 
 //go:embed schema.sql schema_sqlite.sql schema_pg.sql
 var schemaFS embed.FS
@@ -35,6 +52,7 @@ type Store struct {
 	readOnly      bool // Opened via OpenReadOnly; skips WAL checkpoint on close
 	fts5Available bool // Whether FTS5 is available for full-text search
 	closeCleanup  func()
+	encryptionKey []byte // If non-nil, encryption is active (used for file-level encryption)
 }
 
 const defaultSQLiteParams = "?_journal_mode=WAL&_busy_timeout=30000&_synchronous=NORMAL&_foreign_keys=ON"
@@ -202,6 +220,69 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 	return s, nil
 }
 
+// OpenReadOnlyEncrypted opens an existing SQLCipher-encrypted database in
+// read-only mode. Mirrors OpenReadOnly but threads the cipher key through
+// the DSN so the driver can decrypt pages before the first read. Used by
+// query-only workloads (MCP server) against an encrypted archive.
+func OpenReadOnlyEncrypted(dbPath string, key []byte) (*Store, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("encryption key must be 32 bytes, got %d", len(key))
+	}
+	if isPostgresURL(dbPath) {
+		return nil, fmt.Errorf("encryption at rest is only supported for SQLite databases")
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, fmt.Errorf(
+			"database not found: %s "+
+				"(run 'msgvault init-db' first)", dbPath,
+		)
+	}
+
+	// SECURITY: DSN contains the hex-encoded key. Same precautions as
+	// OpenEncrypted apply — never log or include in returned errors.
+	// _query_only=true is the same read-only mechanism used by
+	// OpenReadOnly; it preserves WAL-sidecar handling while rejecting
+	// write SQL at the query layer. The cipher params from
+	// encryptedDSNSuffix already include _busy_timeout=30000, which is
+	// the value we want for contended MCP readers.
+	dsn := dbPath + encryptedDSNSuffix(key) + "&_query_only=true"
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open encrypted database (read-only): %w", err)
+	}
+
+	db.SetMaxOpenConns(4)
+
+	// Verify the key opens the existing schema. Same probe as OpenEncrypted;
+	// SELECTs are permitted under _query_only.
+	if _, err := db.Exec("SELECT count(*) FROM sqlite_master"); err != nil {
+		_ = db.Close()
+		if strings.Contains(err.Error(), "file is not a database") ||
+			strings.Contains(err.Error(), "not a database") {
+			return nil, fmt.Errorf("wrong encryption key or database is not encrypted")
+		}
+		return nil, fmt.Errorf("verify encryption key: %w", err)
+	}
+
+	dialect := &SQLiteDialect{}
+	if err := dialect.InitConn(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init connection: %w", err)
+	}
+
+	keyCopy := make([]byte, len(key))
+	copy(keyCopy, key)
+	s := &Store{
+		db:            newLoggedDB(db, dialect.Rebind),
+		dbPath:        dbPath,
+		dialect:       dialect,
+		readOnly:      true,
+		encryptionKey: keyCopy,
+	}
+	s.fts5Available = dialect.FTSAvailable(db)
+	return s, nil
+}
+
 // openPostgresReadOnly opens a PostgreSQL database in read-only mode.
 //
 // Read-only enforcement uses pgx's RuntimeParams so that
@@ -275,6 +356,82 @@ func openPostgresDB(dbURL string, readOnly bool) (*sql.DB, func(), error) {
 		return nil, nil, fmt.Errorf("open PostgreSQL: %w", err)
 	}
 	return db, cleanup, nil
+}
+
+// OpenEncrypted opens or creates the SQLite database at the given path with
+// SQLCipher v4-compatible encryption via SQLite3MultipleCiphers (sqlite3mc).
+// The key must be exactly 32 bytes (256-bit) and is supplied to the cipher
+// without further KDF stretching (kdf_iter=0). PostgreSQL URLs are not
+// supported — encryption at rest applies to the SQLite backend only.
+//
+// All cipher configuration travels in the DSN so the driver applies it
+// before the first PRAGMA (busy_timeout) that would otherwise touch the
+// encrypted file header. The driver applies cipher → legacy → kdf_iter →
+// key in that fixed order ahead of busy_timeout and any other auto PRAGMAs.
+func OpenEncrypted(dbPath string, key []byte) (*Store, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("encryption key must be 32 bytes, got %d", len(key))
+	}
+	if isPostgresURL(dbPath) {
+		return nil, fmt.Errorf("encryption at rest is only supported for SQLite databases")
+	}
+
+	// Ensure directory exists (skip for in-memory databases)
+	if dbPath != ":memory:" && !strings.Contains(dbPath, ":memory:") {
+		dir := filepath.Dir(dbPath)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return nil, fmt.Errorf("create db directory: %w", err)
+		}
+	}
+
+	// SECURITY: the DSN contains the hex-encoded key — never log, return
+	// in errors, or trace it. encryptedDSN is constructed locally and
+	// passed only to sql.Open + the driver.
+	dsn := dbPath + encryptedDSNSuffix(key)
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open encrypted database: %w", err)
+	}
+
+	if dbPath == ":memory:" || strings.Contains(dbPath, ":memory:") {
+		db.SetMaxOpenConns(1)
+	} else {
+		db.SetMaxOpenConns(4)
+	}
+
+	// Verify the key opens the existing schema. Skip on empty/missing
+	// files so the first write can initialize the encrypted header.
+	skipVerify := false
+	if dbPath != ":memory:" && !strings.Contains(dbPath, ":memory:") {
+		if info, statErr := os.Stat(dbPath); statErr != nil || info.Size() == 0 {
+			skipVerify = true
+		}
+	}
+	if !skipVerify {
+		if _, err := db.Exec("SELECT count(*) FROM sqlite_master"); err != nil {
+			_ = db.Close()
+			if strings.Contains(err.Error(), "file is not a database") ||
+				strings.Contains(err.Error(), "not a database") {
+				return nil, fmt.Errorf("wrong encryption key or database is not encrypted")
+			}
+			return nil, fmt.Errorf("verify encryption key: %w", err)
+		}
+	}
+
+	dialect := &SQLiteDialect{}
+	if err := dialect.InitConn(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init connection: %w", err)
+	}
+
+	keyCopy := make([]byte, len(key))
+	copy(keyCopy, key)
+	return &Store{
+		db:            newLoggedDB(db, dialect.Rebind),
+		dbPath:        dbPath,
+		dialect:       dialect,
+		encryptionKey: keyCopy,
+	}, nil
 }
 
 // Close checkpoints the WAL (unless read-only) and closes the database.
@@ -509,6 +666,21 @@ func execInChunks[T any](db chunkQuerier, ids []T, prefixArgs []interface{}, que
 // for PostgreSQL.
 func (s *Store) Rebind(query string) string {
 	return s.dialect.Rebind(query)
+}
+
+// EncryptionKey returns a copy of the encryption key, or nil if encryption is not active.
+func (s *Store) EncryptionKey() []byte {
+	if s.encryptionKey == nil {
+		return nil
+	}
+	cp := make([]byte, len(s.encryptionKey))
+	copy(cp, s.encryptionKey)
+	return cp
+}
+
+// IsEncrypted returns whether encryption is active for this store.
+func (s *Store) IsEncrypted() bool {
+	return len(s.encryptionKey) > 0
 }
 
 // FTS5Available returns whether FTS5 full-text search is available.

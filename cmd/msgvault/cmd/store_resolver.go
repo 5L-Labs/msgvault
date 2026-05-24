@@ -1,10 +1,12 @@
 package cmd
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"time"
 
+	"github.com/wesm/msgvault/internal/encryption"
 	"github.com/wesm/msgvault/internal/remote"
 	"github.com/wesm/msgvault/internal/store"
 )
@@ -106,11 +108,11 @@ func IsRemoteMode() bool {
 // OpenStore returns either a local or remote store based on configuration.
 // If [remote].url is set in config and --local is not specified, uses remote.
 // Otherwise uses local SQLite database.
-func OpenStore() (MessageStore, error) {
+func OpenStore(ctx context.Context) (MessageStore, error) {
 	if IsRemoteMode() {
 		return openRemoteStore()
 	}
-	return openLocalStore()
+	return openLocalStore(ctx)
 }
 
 // OpenRemoteStore opens a remote store, returning error if not configured.
@@ -128,16 +130,54 @@ func OpenRemoteStore() (RemoteStore, error) {
 }
 
 // openLocalStore opens the local SQLite database.
-func openLocalStore() (*store.Store, error) {
+// If encryption is enabled in config, it retrieves the key from the configured
+// provider and opens with SQLCipher encryption.
+func openLocalStore(ctx context.Context) (*store.Store, error) {
 	dbPath := cfg.DatabaseDSN()
+
+	if cfg.Encryption.Enabled {
+		provider, err := encryption.NewProvider(cfg.Encryption, dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("creating encryption provider: %w", err)
+		}
+		key, err := provider.GetKey(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("retrieving encryption key: %w", err)
+		}
+		return store.OpenEncrypted(dbPath, key)
+	}
+
 	return store.Open(dbPath)
+}
+
+// openLocalStoreReadOnly opens the local SQLite database in read-only mode.
+// If encryption is enabled in config, it retrieves the key from the configured
+// provider and opens with SQLCipher encryption. Used by query-only commands
+// (MCP server) that must coexist with concurrent writers without contending
+// for the write lock.
+func openLocalStoreReadOnly(ctx context.Context) (*store.Store, error) {
+	dbPath := cfg.DatabaseDSN()
+
+	if cfg.Encryption.Enabled {
+		provider, err := encryption.NewProvider(cfg.Encryption, dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("creating encryption provider: %w", err)
+		}
+		key, err := provider.GetKey(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("retrieving encryption key: %w", err)
+		}
+		return store.OpenReadOnlyEncrypted(dbPath, key)
+	}
+
+	return store.OpenReadOnly(dbPath)
 }
 
 // openLocalStoreAndInit opens the local SQLite database, initializes the
 // schema, and runs startup migrations. Callers that previously called
 // store.Open + s.InitSchema separately should migrate to this helper.
-func openLocalStoreAndInit() (*store.Store, error) {
-	s, err := openLocalStore()
+func openLocalStoreAndInit(ctx context.Context) (*store.Store, error) {
+	s, err := openLocalStore(ctx)
 	if err != nil {
 		return nil, err
 	}

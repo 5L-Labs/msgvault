@@ -23,8 +23,9 @@ type SQLQuerier interface {
 // probeColumns checks which columns exist in a Parquet file.
 // Returns a set of column names present in the schema.
 // On any error, returns an empty map (callers supply defaults).
+// encryptionOpt is appended to the read_parquet() call (e.g. ", encryption_config=...").
 func probeColumns(
-	db *sql.DB, pathPattern string, hivePartitioning bool,
+	db *sql.DB, pathPattern string, hivePartitioning bool, encryptionOpt string,
 ) map[string]bool {
 	cols := make(map[string]bool)
 	hiveOpt := ""
@@ -33,8 +34,8 @@ func probeColumns(
 	}
 	escaped := strings.ReplaceAll(pathPattern, "'", "''")
 	q := fmt.Sprintf(
-		"DESCRIBE SELECT * FROM read_parquet('%s'%s)",
-		escaped, hiveOpt,
+		"DESCRIBE SELECT * FROM read_parquet('%s'%s%s)",
+		escaped, hiveOpt, encryptionOpt,
 	)
 	rows, err := db.Query(q)
 	if err != nil {
@@ -77,7 +78,8 @@ type optionalCol struct {
 // buildViewSQL generates the CREATE OR REPLACE VIEW statement for
 // a single view definition, using the probed column set to decide
 // how to handle optional columns.
-func buildViewSQL(def viewDef, probedCols map[string]bool) string {
+// encryptionOpt is appended to the read_parquet() call (e.g. ", encryption_config=...").
+func buildViewSQL(def viewDef, probedCols map[string]bool, encryptionOpt string) string {
 	replace := make([]string, len(def.replaceCols))
 	copy(replace, def.replaceCols)
 
@@ -105,24 +107,25 @@ func buildViewSQL(def viewDef, probedCols map[string]bool) string {
 	}
 
 	return fmt.Sprintf(
-		"CREATE OR REPLACE VIEW %s AS %s FROM read_parquet('%s'%s)",
-		def.name, selectClause, escaped, hiveOpt,
+		"CREATE OR REPLACE VIEW %s AS %s FROM read_parquet('%s'%s%s)",
+		def.name, selectClause, escaped, hiveOpt, encryptionOpt,
 	)
 }
 
 // probeAllOptionalColumns probes Parquet schemas for all tables that
 // have optional columns, returning a map of table name -> column set.
 // Used by both RegisterViews and RegisterViewsWithColumns.
-func probeAllOptionalColumns(db *sql.DB, analyticsDir string) map[string]map[string]bool {
+// encryptionOpt is forwarded to each probeColumns call.
+func probeAllOptionalColumns(db *sql.DB, analyticsDir string, encryptionOpt string) map[string]map[string]bool {
 	msgGlob := filepath.Join(analyticsDir, "messages", "**", "*.parquet")
 	tablePath := func(name string) string {
 		return filepath.Join(analyticsDir, name, "*.parquet")
 	}
 	return map[string]map[string]bool{
-		"messages":      probeColumns(db, msgGlob, true),
-		"participants":  probeColumns(db, tablePath("participants"), false),
-		"conversations": probeColumns(db, tablePath("conversations"), false),
-		"sources":       probeColumns(db, tablePath("sources"), false),
+		"messages":      probeColumns(db, msgGlob, true, encryptionOpt),
+		"participants":  probeColumns(db, tablePath("participants"), false, encryptionOpt),
+		"conversations": probeColumns(db, tablePath("conversations"), false, encryptionOpt),
+		"sources":       probeColumns(db, tablePath("sources"), false, encryptionOpt),
 	}
 }
 
@@ -130,15 +133,16 @@ func probeAllOptionalColumns(db *sql.DB, analyticsDir string) map[string]map[str
 // analyticsDir. Each view normalises types and supplies defaults
 // for optional columns that may be absent in older cache files.
 func RegisterViews(db *sql.DB, analyticsDir string) error {
-	optCols := probeAllOptionalColumns(db, analyticsDir)
-	return RegisterViewsWithColumns(db, analyticsDir, optCols)
+	optCols := probeAllOptionalColumns(db, analyticsDir, "")
+	return RegisterViewsWithColumns(db, analyticsDir, optCols, "")
 }
 
 // RegisterViewsWithColumns is like RegisterViews but uses pre-computed
 // optional column info instead of probing Parquet schemas. Used by
 // NewDuckDBEngine which already probed columns during initialisation.
-func RegisterViewsWithColumns(db *sql.DB, analyticsDir string, optCols map[string]map[string]bool) error {
-	if err := createBaseViews(db, analyticsDir, optCols); err != nil {
+// encryptionOpt is appended to each read_parquet() call (e.g. ", encryption_config=...").
+func RegisterViewsWithColumns(db *sql.DB, analyticsDir string, optCols map[string]map[string]bool, encryptionOpt string) error {
+	if err := createBaseViews(db, analyticsDir, optCols, encryptionOpt); err != nil {
 		return fmt.Errorf("create base views: %w", err)
 	}
 	return createConvenienceViews(db)
@@ -146,7 +150,8 @@ func RegisterViewsWithColumns(db *sql.DB, analyticsDir string, optCols map[strin
 
 // createBaseViews creates the raw Parquet-backed views using the
 // pre-computed optional column map so no additional Parquet probes occur.
-func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[string]bool) error {
+// encryptionOpt is appended to each read_parquet() call.
+func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[string]bool, encryptionOpt string) error {
 	msgGlob := filepath.Join(
 		analyticsDir, "messages", "**", "*.parquet",
 	)
@@ -310,7 +315,7 @@ func createBaseViews(db *sql.DB, analyticsDir string, optCols map[string]map[str
 		if probe == nil {
 			probe = map[string]bool{}
 		}
-		stmt := buildViewSQL(d.def, probe)
+		stmt := buildViewSQL(d.def, probe, encryptionOpt)
 		if _, err := db.Exec(stmt); err != nil {
 			return fmt.Errorf("create view %s: %w", d.def.name, err)
 		}

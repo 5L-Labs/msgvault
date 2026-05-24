@@ -59,6 +59,9 @@ type Options struct {
 	// TextEngine provides text message query operations.
 	// When non-nil, the 'm' key toggles between Email and Texts mode.
 	TextEngine query.TextEngine
+
+	// Encrypted indicates database encryption is active (shows 🔒 in footer).
+	Encrypted bool
 }
 
 // modalType represents the type of modal dialog.
@@ -211,6 +214,9 @@ type Model struct {
 	exportSelection map[int]bool // Selected attachment indices for export
 	exportCursor    int          // Cursor position in export modal
 
+	// Encryption state
+	encrypted bool
+
 	// Quit flag
 	quitting bool
 }
@@ -244,6 +250,7 @@ func New(engine query.Engine, opts Options) Model {
 		textEngine:         textEngine,
 		actions:            NewActionController(engine, opts.DataDir, nil),
 		version:            opts.Version,
+		encrypted:          opts.Encrypted,
 		aggregateLimit:     aggLimit,
 		threadMessageLimit: threadLimit,
 		isRemote:           opts.IsRemote,

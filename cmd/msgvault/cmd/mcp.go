@@ -11,7 +11,6 @@ import (
 	"github.com/spf13/cobra"
 	mcpserver "github.com/wesm/msgvault/internal/mcp"
 	"github.com/wesm/msgvault/internal/query"
-	"github.com/wesm/msgvault/internal/store"
 )
 
 var mcpForceSQL bool
@@ -45,7 +44,12 @@ Add to Claude Desktop config:
 		// (one per Claude Code session) access the same database.
 		// Schema migrations and FTS backfill are write operations
 		// handled by init-db / sync / tui — not by MCP.
-		s, err := store.OpenReadOnly(dbPath)
+		//
+		// Route through openLocalStoreReadOnly so an encrypted archive
+		// resolves its cipher key via the configured provider; a bare
+		// store.OpenReadOnly cannot decrypt SQLCipher pages and would
+		// fail with "file is not a database".
+		s, err := openLocalStoreReadOnly(cmd.Context())
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}
@@ -73,6 +77,10 @@ Add to Claude Desktop config:
 			var duckOpts query.DuckDBOptions
 			if mcpNoSQLiteScanner {
 				duckOpts.DisableSQLiteScanner = true
+			}
+			if cfg.Encryption.Enabled {
+				duckOpts.Encrypted = true
+				duckOpts.EncryptionKey = s.EncryptionKey()
 			}
 			duckEngine, err := query.NewDuckDBEngine(analyticsDir, dbPath, s.DB(), duckOpts)
 			if err != nil {

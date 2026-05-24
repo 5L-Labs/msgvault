@@ -3,6 +3,7 @@ package query
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -39,6 +40,7 @@ type DuckDBEngine struct {
 	sqliteDB         *sql.DB       // Direct SQLite connection for FTS and body retrieval
 	sqliteEngine     *SQLiteEngine // Reusable engine for FTS cache, created once if sqliteDB is set
 	hasSQLiteScanner bool          // true if DuckDB's sqlite extension is loaded
+	parquetEncrypted bool          // true if Parquet files use Modular Encryption
 	tempTableSeq     atomic.Uint64 // Unique suffix for temp tables to avoid concurrent collisions
 
 	// optionalCols tracks which columns exist in each Parquet table's schema.
@@ -63,6 +65,16 @@ type DuckDBOptions struct {
 	// queries to route through sqliteEngine, matching the Windows code path.
 	// Useful for testing the non-scanner code path on Linux/macOS.
 	DisableSQLiteScanner bool
+
+	// Encrypted indicates the SQLite database is SQLCipher-encrypted.
+	// DuckDB's sqlite_scanner cannot read SQLCipher files, so this forces
+	// the direct-SQLite fallback path (same as DisableSQLiteScanner).
+	Encrypted bool
+
+	// EncryptionKey is the raw 32-byte key for Parquet Modular Encryption.
+	// When set, all read_parquet() calls include encryption_config.
+	// The key is registered via PRAGMA add_parquet_key on engine creation.
+	EncryptionKey []byte
 }
 
 // NewDuckDBEngine creates a new DuckDB-backed query engine.
@@ -107,7 +119,7 @@ func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, o
 	// DisableSQLiteScanner forces the same fallback on any platform (for testing).
 	// On other platforms, try to load but fall back gracefully (e.g. no internet).
 	var hasSQLiteScanner bool
-	if sqlitePath != "" && runtime.GOOS != "windows" && !opt.DisableSQLiteScanner {
+	if sqlitePath != "" && runtime.GOOS != "windows" && !opt.DisableSQLiteScanner && !opt.Encrypted {
 		if _, err := db.Exec("INSTALL sqlite; LOAD sqlite;"); err != nil {
 			log.Printf("[warn] sqlite_scanner extension unavailable, falling back to direct SQLite: %v", err)
 		} else {
@@ -120,6 +132,24 @@ func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, o
 				hasSQLiteScanner = true
 			}
 		}
+	}
+
+	// Register Parquet encryption key if provided
+	var parquetEncrypted bool
+	if len(opt.EncryptionKey) > 0 {
+		if len(opt.EncryptionKey) != 32 {
+			db.Close()
+			return nil, fmt.Errorf("encryption key must be exactly 32 bytes, got %d", len(opt.EncryptionKey))
+		}
+		// Base64-encode the binary key for DuckDB Parquet Modular Encryption
+		// DuckDB's add_parquet_key accepts base64-encoded keys
+		parquetKeyB64 := base64.StdEncoding.EncodeToString(opt.EncryptionKey)
+		pragmaSQL := fmt.Sprintf("PRAGMA add_parquet_key('msgvault_key', '%s')", parquetKeyB64)
+		if _, err := db.Exec(pragmaSQL); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("register parquet encryption key: %w", err)
+		}
+		parquetEncrypted = true
 	}
 
 	// Create reusable SQLiteEngine if we have a direct connection
@@ -136,6 +166,7 @@ func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, o
 		sqliteDB:         sqliteDB,
 		sqliteEngine:     sqliteEngine,
 		hasSQLiteScanner: hasSQLiteScanner,
+		parquetEncrypted: parquetEncrypted,
 	}
 
 	// Probe Parquet schemas for optional columns added in PR #160 (WhatsApp import).
@@ -166,7 +197,7 @@ func NewDuckDBEngine(analyticsDir string, sqlitePath string, sqliteDB *sql.DB, o
 
 	// Register SQL views over Parquet files for raw SQL access.
 	// Pass the already-probed optionalCols to avoid a redundant schema probe.
-	if err := RegisterViewsWithColumns(db, analyticsDir, engine.optionalCols); err != nil {
+	if err := RegisterViewsWithColumns(db, analyticsDir, engine.optionalCols, engine.parquetEncryptionOpt()); err != nil {
 		log.Printf("[warn] failed to register SQL views: %v", err)
 		// Non-fatal: existing CTE-based queries still work.
 	}
@@ -244,7 +275,7 @@ func (e *DuckDBEngine) parquetPath(table string) string {
 func (e *DuckDBEngine) probeParquetColumns(
 	pathPattern string, hivePartitioning bool,
 ) map[string]bool {
-	return probeColumns(e.db, pathPattern, hivePartitioning)
+	return probeColumns(e.db, pathPattern, hivePartitioning, e.parquetEncryptionOpt())
 }
 
 // hasCol returns true if the named column exists in the Parquet schema for the given table.
@@ -257,6 +288,15 @@ func (e *DuckDBEngine) hasCol(table, col string) bool {
 		return true // table not probed — assume present
 	}
 	return tbl[col]
+}
+
+// parquetEncryptionOpt returns the encryption_config option for read_parquet()
+// calls when Parquet Modular Encryption is active, or empty string otherwise.
+func (e *DuckDBEngine) parquetEncryptionOpt() string {
+	if e.parquetEncrypted {
+		return ", encryption_config={footer_key: 'msgvault_key'}"
+	}
+	return ""
 }
 
 // parquetCTEs returns common CTEs for reading all Parquet tables.
@@ -307,7 +347,7 @@ func (e *DuckDBEngine) parquetCTEs() string {
 	if len(msgExtra) > 0 {
 		msgCTE += ", " + strings.Join(msgExtra, ", ")
 	}
-	msgCTE += fmt.Sprintf(" FROM read_parquet('%s', hive_partitioning=true, union_by_name=true)", e.parquetGlob())
+	msgCTE += fmt.Sprintf(" FROM read_parquet('%s', hive_partitioning=true, union_by_name=true%s)", e.parquetGlob(), e.parquetEncryptionOpt())
 
 	// --- participants CTE ---
 	pReplace := []string{
@@ -326,7 +366,7 @@ func (e *DuckDBEngine) parquetCTEs() string {
 	if len(pExtra) > 0 {
 		pCTE += ", " + strings.Join(pExtra, ", ")
 	}
-	pCTE += fmt.Sprintf(" FROM read_parquet('%s')", e.parquetPath("participants"))
+	pCTE += fmt.Sprintf(" FROM read_parquet('%s'%s)", e.parquetPath("participants"), e.parquetEncryptionOpt())
 
 	// --- conversations CTE ---
 	convReplace := []string{
@@ -348,7 +388,7 @@ func (e *DuckDBEngine) parquetCTEs() string {
 	if len(convExtra) > 0 {
 		convCTE += ", " + strings.Join(convExtra, ", ")
 	}
-	convCTE += fmt.Sprintf(" FROM read_parquet('%s')", e.parquetPath("conversations"))
+	convCTE += fmt.Sprintf(" FROM read_parquet('%s'%s)", e.parquetPath("conversations"), e.parquetEncryptionOpt())
 
 	// --- sources CTE ---
 	srcReplace := []string{
@@ -364,8 +404,9 @@ func (e *DuckDBEngine) parquetCTEs() string {
 	if len(srcExtra) > 0 {
 		srcCTE += ", " + strings.Join(srcExtra, ", ")
 	}
-	srcCTE += fmt.Sprintf(" FROM read_parquet('%s')", e.parquetPath("sources"))
+	srcCTE += fmt.Sprintf(" FROM read_parquet('%s'%s)", e.parquetPath("sources"), e.parquetEncryptionOpt())
 
+	encOpt := e.parquetEncryptionOpt()
 	return fmt.Sprintf(`
 		msg AS (
 			%s
@@ -376,7 +417,7 @@ func (e *DuckDBEngine) parquetCTEs() string {
 				CAST(participant_id AS BIGINT) AS participant_id,
 				CAST(recipient_type AS VARCHAR) AS recipient_type,
 				CAST(display_name AS VARCHAR) AS display_name
-			) FROM read_parquet('%s')
+			) FROM read_parquet('%s'%s)
 		),
 		p AS (
 			%s
@@ -385,19 +426,19 @@ func (e *DuckDBEngine) parquetCTEs() string {
 			SELECT * REPLACE (
 				CAST(id AS BIGINT) AS id,
 				CAST(name AS VARCHAR) AS name
-			) FROM read_parquet('%s')
+			) FROM read_parquet('%s'%s)
 		),
 		ml AS (
 			SELECT * REPLACE (
 				CAST(message_id AS BIGINT) AS message_id,
 				CAST(label_id AS BIGINT) AS label_id
-			) FROM read_parquet('%s')
+			) FROM read_parquet('%s'%s)
 		),
 		att AS (
 			SELECT CAST(message_id AS BIGINT) AS message_id,
 				SUM(COALESCE(TRY_CAST(size AS BIGINT), 0)) as attachment_size,
 				COUNT(*) as attachment_count
-			FROM read_parquet('%s')
+			FROM read_parquet('%s'%s)
 			GROUP BY 1
 		),
 		src AS (
@@ -407,11 +448,11 @@ func (e *DuckDBEngine) parquetCTEs() string {
 			%s
 		)
 	`, msgCTE,
-		e.parquetPath("message_recipients"),
+		e.parquetPath("message_recipients"), encOpt,
 		pCTE,
-		e.parquetPath("labels"),
-		e.parquetPath("message_labels"),
-		e.parquetPath("attachments"),
+		e.parquetPath("labels"), encOpt,
+		e.parquetPath("message_labels"), encOpt,
+		e.parquetPath("attachments"), encOpt,
 		srcCTE,
 		convCTE)
 }

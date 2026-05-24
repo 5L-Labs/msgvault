@@ -260,7 +260,8 @@ func runLocalSearch(cmd *cobra.Command, queryStr string, scope Scope, scopedStor
 		s = scopedStore
 	} else {
 		var err error
-		s, err = store.Open(cfg.DatabaseDSN())
+		// Open database (handles encryption if enabled)
+		s, err = openLocalStore(cmd.Context())
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}

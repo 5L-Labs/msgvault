@@ -33,7 +33,7 @@ Use --local to force local database.`,
 
 		// Scoped stats require a local store for scope resolution and GetStatsForScope.
 		if scoped {
-			st, err := openLocalStoreAndInit()
+			st, err := openLocalStoreAndInit(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("open store: %w", err)
 			}
@@ -107,9 +107,9 @@ Use --local to force local database.`,
 			err error
 		)
 		if IsRemoteMode() {
-			s, err = OpenStore()
+			s, err = OpenStore(cmd.Context())
 		} else {
-			s, err = openLocalStoreAndInit()
+			s, err = openLocalStoreAndInit(cmd.Context())
 		}
 		if err != nil {
 			return fmt.Errorf("open store: %w", err)

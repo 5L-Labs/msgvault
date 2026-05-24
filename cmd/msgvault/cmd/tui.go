@@ -81,7 +81,7 @@ Remote Mode:
 		} else {
 			// Local mode - use local database
 			dbPath := cfg.DatabaseDSN()
-			s, err := store.Open(dbPath)
+			s, err := openLocalStore(cmd.Context())
 			if err != nil {
 				return fmt.Errorf("open database: %w", err)
 			}
@@ -127,6 +127,10 @@ Remote Mode:
 				if noSQLiteScanner {
 					duckOpts.DisableSQLiteScanner = true
 				}
+				if cfg.Encryption.Enabled {
+					duckOpts.Encrypted = true
+					duckOpts.EncryptionKey = s.EncryptionKey()
+				}
 				duckEngine, err := query.NewDuckDBEngine(analyticsDir, dbPath, s.DB(), duckOpts)
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: Failed to open Parquet engine: %v\n", err)
@@ -158,6 +162,7 @@ Remote Mode:
 			Version:    Version,
 			IsRemote:   isRemote,
 			TextEngine: textEngine,
+			Encrypted:  cfg.Encryption.Enabled,
 		})
 		p := tea.NewProgram(model, tea.WithAltScreen())
 

@@ -51,9 +51,8 @@ Examples:
 		oauthAppExplicit := cmd.Flags().Changed("oauth-app")
 		var clientSecretsPath string
 
-		// Initialize database (in case it's new)
-		dbPath := cfg.DatabaseDSN()
-		s, err := store.Open(dbPath)
+		// Initialize database (in case it's new, handles encryption if enabled)
+		s, err := openLocalStore(cmd.Context())
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}

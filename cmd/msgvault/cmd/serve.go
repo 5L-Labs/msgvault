@@ -77,9 +77,9 @@ func runServe(cmd *cobra.Command, args []string) error {
 			"hint", "Add accounts to config.toml or upload tokens via API first")
 	}
 
-	// Open database
+	// Open database (handles encryption if enabled)
 	dbPath := cfg.DatabaseDSN()
-	s, err := store.Open(dbPath)
+	s, err := openLocalStore(cmd.Context())
 	if err != nil {
 		return fmt.Errorf("open database: %w", err)
 	}

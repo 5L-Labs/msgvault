@@ -385,7 +385,7 @@ Examples:
 
 		// Open database early so we can resolve account identifiers.
 		dbPath := cfg.DatabaseDSN()
-		s, err := store.Open(dbPath)
+		s, err := openLocalStore(cmd.Context())
 		if err != nil {
 			return fmt.Errorf("open database: %w", err)
 		}
