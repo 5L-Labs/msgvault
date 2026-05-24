@@ -220,6 +220,69 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 	return s, nil
 }
 
+// OpenReadOnlyEncrypted opens an existing SQLCipher-encrypted database in
+// read-only mode. Mirrors OpenReadOnly but threads the cipher key through
+// the DSN so the driver can decrypt pages before the first read. Used by
+// query-only workloads (MCP server) against an encrypted archive.
+func OpenReadOnlyEncrypted(dbPath string, key []byte) (*Store, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("encryption key must be 32 bytes, got %d", len(key))
+	}
+	if isPostgresURL(dbPath) {
+		return nil, fmt.Errorf("encryption at rest is only supported for SQLite databases")
+	}
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, fmt.Errorf(
+			"database not found: %s "+
+				"(run 'msgvault init-db' first)", dbPath,
+		)
+	}
+
+	// SECURITY: DSN contains the hex-encoded key. Same precautions as
+	// OpenEncrypted apply — never log or include in returned errors.
+	// _query_only=true is the same read-only mechanism used by
+	// OpenReadOnly; it preserves WAL-sidecar handling while rejecting
+	// write SQL at the query layer. The cipher params from
+	// encryptedDSNSuffix already include _busy_timeout=30000, which is
+	// the value we want for contended MCP readers.
+	dsn := dbPath + encryptedDSNSuffix(key) + "&_query_only=true"
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open encrypted database (read-only): %w", err)
+	}
+
+	db.SetMaxOpenConns(4)
+
+	// Verify the key opens the existing schema. Same probe as OpenEncrypted;
+	// SELECTs are permitted under _query_only.
+	if _, err := db.Exec("SELECT count(*) FROM sqlite_master"); err != nil {
+		_ = db.Close()
+		if strings.Contains(err.Error(), "file is not a database") ||
+			strings.Contains(err.Error(), "not a database") {
+			return nil, fmt.Errorf("wrong encryption key or database is not encrypted")
+		}
+		return nil, fmt.Errorf("verify encryption key: %w", err)
+	}
+
+	dialect := &SQLiteDialect{}
+	if err := dialect.InitConn(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init connection: %w", err)
+	}
+
+	keyCopy := make([]byte, len(key))
+	copy(keyCopy, key)
+	s := &Store{
+		db:            newLoggedDB(db, dialect.Rebind),
+		dbPath:        dbPath,
+		dialect:       dialect,
+		readOnly:      true,
+		encryptionKey: keyCopy,
+	}
+	s.fts5Available = dialect.FTSAvailable(db)
+	return s, nil
+}
+
 // openPostgresReadOnly opens a PostgreSQL database in read-only mode.
 //
 // Read-only enforcement uses pgx's RuntimeParams so that

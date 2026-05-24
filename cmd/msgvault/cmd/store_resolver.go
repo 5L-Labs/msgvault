@@ -150,6 +150,29 @@ func openLocalStore(ctx context.Context) (*store.Store, error) {
 	return store.Open(dbPath)
 }
 
+// openLocalStoreReadOnly opens the local SQLite database in read-only mode.
+// If encryption is enabled in config, it retrieves the key from the configured
+// provider and opens with SQLCipher encryption. Used by query-only commands
+// (MCP server) that must coexist with concurrent writers without contending
+// for the write lock.
+func openLocalStoreReadOnly(ctx context.Context) (*store.Store, error) {
+	dbPath := cfg.DatabaseDSN()
+
+	if cfg.Encryption.Enabled {
+		provider, err := encryption.NewProvider(cfg.Encryption, dbPath)
+		if err != nil {
+			return nil, fmt.Errorf("creating encryption provider: %w", err)
+		}
+		key, err := provider.GetKey(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("retrieving encryption key: %w", err)
+		}
+		return store.OpenReadOnlyEncrypted(dbPath, key)
+	}
+
+	return store.OpenReadOnly(dbPath)
+}
+
 // openLocalStoreAndInit opens the local SQLite database, initializes the
 // schema, and runs startup migrations. Callers that previously called
 // store.Open + s.InitSchema separately should migrate to this helper.
