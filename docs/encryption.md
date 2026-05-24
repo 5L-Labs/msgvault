@@ -163,8 +163,13 @@ msgvault key fingerprint   # run on both; the fingerprints must match
 ### Headless Linux servers (NAS / no desktop keyring)
 
 Server and container deployments usually have no Secret Service / D-Bus
-keyring, so the default `keyring` provider will fail. Import into a file-based
-provider instead:
+keyring, so the default `keyring` provider will fail with an error like:
+
+```
+reading key from OS keyring: The name org.freedesktop.secrets was not provided by any .service files
+```
+
+Import into a file-based provider instead:
 
 ```bash
 msgvault key import --from msgvault-key.txt \
@@ -173,6 +178,85 @@ msgvault key import --from msgvault-key.txt \
 
 Or use the `env` / `exec` providers (see [Key Providers](#key-providers)) to
 pull the key from an environment variable or a secrets manager at runtime.
+
+### Running in Docker
+
+The official image (`Dockerfile`) sets `MSGVAULT_HOME=/data` and runs as the
+`msgvault` user (uid 1000). Bind-mount a host directory for persistence and
+inject the key with one of the providers below.
+
+**Option A — `env` provider (simplest for one-off runs):**
+
+```bash
+# on macOS: capture the base64 key
+KEY=$(msgvault key export --stdout)
+
+# transfer KEY to the lunarBeacon host securely (ssh env, secret store, etc.)
+# place the encrypted msgvault.db at /srv/msgvault/msgvault.db, then:
+docker run --rm -v /srv/msgvault:/data \
+  -e MSGVAULT_ENCRYPTION_KEY="$KEY" \
+  msgvault:enc key fingerprint
+# fingerprint must match `msgvault key fingerprint` on macOS
+
+docker run --rm -v /srv/msgvault:/data \
+  -e MSGVAULT_ENCRYPTION_KEY="$KEY" \
+  msgvault:enc stats
+```
+
+For this to work, `config.toml` at `/srv/msgvault/config.toml` must select the
+`env` provider:
+
+```toml
+[encryption]
+enabled = true
+provider = "env"
+```
+
+**Option B — `keyfile` provider (recommended for long-running `serve`):**
+
+```bash
+# on lunarBeacon
+mkdir -p /srv/msgvault/secrets
+cp msgvault-key.b64 /srv/msgvault/secrets/msgvault-key
+chmod 600 /srv/msgvault/secrets/msgvault-key
+```
+
+Edit `/srv/msgvault/config.toml` to point at the in-container path:
+
+```toml
+[encryption]
+enabled = true
+provider = "keyfile"
+
+[encryption.keyfile]
+path = "/data/secrets/msgvault-key"
+```
+
+Then verify and run:
+
+```bash
+docker run --rm -v /srv/msgvault:/data msgvault:enc key fingerprint
+docker run -d --name msgvault \
+  -v /srv/msgvault:/data \
+  -p 8080:8080 \
+  msgvault:enc serve
+```
+
+### Known gaps in `key import`
+
+`msgvault key import --provider keyfile --keyfile-path PATH` writes the key
+file and saves `enabled = true` / `provider = "keyfile"` to `config.toml`,
+but it does **not** persist `[encryption.keyfile].path` into the saved
+config. Subsequent commands will fail to find the key until you add the
+path block to `config.toml` by hand:
+
+```toml
+[encryption.keyfile]
+path = "/path/you/passed/to/--keyfile-path"
+```
+
+This will be smoothed out in a follow-up; for now the manual edit is the
+reliable path.
 
 ### Notes
 
