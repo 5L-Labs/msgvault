@@ -123,31 +123,76 @@ msgvault key fingerprint
 
 The encrypted `msgvault.db` file is platform-independent — it is standard
 SQLCipher page format, so the same file opens on macOS, Linux, and Windows.
-Migration is therefore: **copy the database file, then move the key.**
+There are two ways to move an archive between machines:
 
-The encryption key is *not* stored inside the database, and the OS keyring is
-scoped by the database's absolute path (e.g. `~/.msgvault/msgvault.db`), which
-differs per machine. Never copy raw keychain entries between machines — always
-go through `key export` / `key import`, which re-scopes the key under the
-destination machine's path.
+| Path | Plaintext exposure | Keys |
+|---|---|---|
+| [Simple](#simple-path-decrypt--ship--encrypt) | DB is plaintext on disk on both ends and in transit (ssh-protected) | Each side has its own independent key |
+| [Paranoid](#paranoid-path-export-key--ship-encrypted-db--import-key) | DB stays encrypted the entire way | Both sides share the same key; fingerprints match |
 
 A single 256-bit key covers both the SQLCipher database and the Parquet
-analytics cache, so one exported key is all you need.
+analytics cache, so one key is all you need on either end.
 
-### macOS → Linux walkthrough
+> **Either path needs a working key provider on the destination.** If the
+> destination is a NAS, server, or container with no desktop keyring, read
+> [Headless Linux servers](#headless-linux-servers-nas--no-desktop-keyring)
+> first — both paths fail on the destination with the same
+> `org.freedesktop.secrets` error otherwise.
+
+### Simple path: decrypt → ship → encrypt
+
+Easiest to reason about. Decrypt locally, copy the plaintext DB over ssh, then
+re-encrypt on the destination with a freshly generated key. The two copies are
+afterwards independent encrypted archives.
+
+```bash
+# --- on macOS (source) ---
+msgvault decrypt                                  # in-place, atomic
+scp ~/.msgvault/msgvault.db lunarbeacon:/srv/msgvault/msgvault.db
+msgvault encrypt                                  # re-encrypt the local copy
+                                                  # (skip if you don't keep one)
+
+# --- on lunarbeacon (destination) ---
+# IMPORTANT: configure a non-keyring provider in config.toml FIRST, or encrypt
+# fails the same way `key import` would. See "Headless Linux servers" below.
+msgvault encrypt
+# Generates a new key, stores it via the configured provider, encrypts the DB.
+
+rm -rf /srv/msgvault/analytics/                   # cache will rebuild on next TUI
+```
+
+Trade-offs to know:
+
+- **Plaintext on disk** on both source and destination during the gap between
+  `decrypt` and `encrypt`. Inside ssh the wire is fine; what's exposed is
+  whatever can read the host filesystem in that window.
+- **Independent keys** — `msgvault key fingerprint` will *not* match across
+  machines. That's expected; the archives are now two separate things sharing
+  history.
+- **Don't shortcut `encrypt` on the destination** — leaving the plaintext DB in
+  place is the default state if you forget.
+
+### Paranoid path: export key → ship encrypted DB → import key
+
+The DB never leaves disk in plaintext. Both sides end up using the same key, so
+fingerprints match and you can verify the transfer cryptographically.
+
+The encryption key is *not* stored inside the database, and the OS keyring is
+scoped by the database's absolute path (`~/.msgvault/msgvault.db`), which
+differs per machine. Never copy raw keychain entries between machines — always
+go through `key export` / `key import`, which re-scopes the key under the
+destination's path.
 
 ```bash
 # --- on macOS (source) ---
 msgvault key export --out msgvault-key.txt        # reads from macOS Keychain
-# securely transfer msgvault.db and msgvault-key.txt to the Linux machine
-# (e.g. scp over SSH); treat the key file like a password
+scp ~/.msgvault/msgvault.db lunarbeacon:/srv/msgvault/msgvault.db
+scp msgvault-key.txt lunarbeacon:/srv/msgvault/   # treat like a password
 
-# --- on Linux (target) ---
-mkdir -p ~/.msgvault
-cp /path/to/transferred/msgvault.db ~/.msgvault/msgvault.db
-msgvault key import --from msgvault-key.txt        # stores key, enables encryption
-rm -rf ~/.msgvault/analytics/                       # drop cache; rebuilt on next TUI launch
-shred -u msgvault-key.txt                           # destroy the transit copy
+# --- on lunarbeacon (destination) ---
+msgvault key import --from /srv/msgvault/msgvault-key.txt
+shred -u /srv/msgvault/msgvault-key.txt           # destroy the transit copy
+rm -rf /srv/msgvault/analytics/                    # cache rebuilds on next TUI
 ```
 
 `key import` writes the key using the configured provider (default: OS keyring),
