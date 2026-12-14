@@ -28,6 +28,9 @@ const (
 )
 
 var topLevelCommandGroups = map[string]string{
+	"decrypt":                  helpGroupOperations,
+	"encrypt":                  helpGroupOperations,
+	"key":                      helpGroupOperations,
 	"archive":                  helpGroupWrite,
 	"unarchive":                helpGroupWrite,
 	"cli":                      helpGroupOperations,

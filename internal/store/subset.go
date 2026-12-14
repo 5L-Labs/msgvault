@@ -186,8 +186,13 @@ func CopySubsetWithOptions(
 	}
 
 	// Phase 2: re-open with foreign keys OFF for bulk copy
-	dsn := dstDBPath +
-		"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=OFF"
+	dsn, _, err := sqliteutil.PrepareDSN(
+		ctx, dstDBPath+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=OFF",
+	)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
 	db, err := sql.Open(sqliteutil.DriverName(), dsn)
 	if err != nil {
 		cleanup()
@@ -201,11 +206,7 @@ func CopySubsetWithOptions(
 		cleanup()
 	}
 
-	escapedSrcPath := strings.ReplaceAll(srcDBPath, "'", "''")
-	attachSQL := fmt.Sprintf(
-		"ATTACH DATABASE '%s' AS src", escapedSrcPath,
-	)
-	if _, err := db.ExecContext(ctx, attachSQL); err != nil {
+	if err := sqliteutil.AttachDatabase(ctx, db, srcDBPath, "src"); err != nil {
 		closeAndCleanup()
 		return nil, fmt.Errorf("attach source database: %w", err)
 	}

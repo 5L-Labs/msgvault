@@ -258,7 +258,10 @@ func openSQLiteContext(ctx context.Context, dbPath, params string) (*Store, erro
 		}
 	}
 
-	dsn := appendSQLiteParams(normalizedDSN, params)
+	dsn, encrypted, err := sqliteutil.PrepareDSN(ctx, appendSQLiteParams(normalizedDSN, params))
+	if err != nil {
+		return nil, err
+	}
 	db, err := sql.Open(sqliteutil.DriverName(), dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
@@ -266,7 +269,16 @@ func openSQLiteContext(ctx context.Context, dbPath, params string) (*Store, erro
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
+		if mismatch := sqliteutil.NormalizeOpenError(encrypted, err); mismatch != nil {
+			return nil, mismatch
+		}
 		return nil, fmt.Errorf("ping database: %w", err)
+	}
+	if encrypted {
+		if err := sqliteutil.VerifyEncryptionKey(ctx, db, filesystemPath); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 
 	// SQLite with WAL supports one writer + multiple readers.
@@ -446,6 +458,10 @@ func OpenReadOnlyContext(ctx context.Context, dbPath string) (*Store, error) {
 		)
 	}
 
+	dsn, encrypted, err := sqliteutil.PrepareDSN(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
 	db, err := sql.Open(sqliteutil.DriverName(), dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open database (read-only): %w", err)
@@ -453,7 +469,16 @@ func OpenReadOnlyContext(ctx context.Context, dbPath string) (*Store, error) {
 
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
+		if mismatch := sqliteutil.NormalizeOpenError(encrypted, err); mismatch != nil {
+			return nil, mismatch
+		}
 		return nil, fmt.Errorf("ping database: %w", err)
+	}
+	if encrypted {
+		if err := sqliteutil.VerifyEncryptionKey(ctx, db, filesystemPath); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
 	}
 
 	setSQLitePoolSize(db)

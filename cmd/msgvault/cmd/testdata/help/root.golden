@@ -107,8 +107,11 @@ Setup, daemon, and integrations:
   completion  Generate shell completion script
   credentials Manage provider credentials on the daemon host
   daemon      Manage the background daemon
+  decrypt     Decrypt database for export or migration
   docbank     Manage the Docbank attachment mirror
+  encrypt     Encrypt existing database
   help        Help about any command
+  key         Manage encryption keys
   logs        View and tail msgvault's structured log files
   mcp         Run MCP server for Claude Desktop integration
   openapi     Print the msgvault OpenAPI schema

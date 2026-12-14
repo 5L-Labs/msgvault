@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -11,9 +12,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"go.kenn.io/kit/consolewindow"
+	"go.kenn.io/msgvault/internal/sqliteutil"
 	"go.kenn.io/msgvault/internal/store"
 	"go.kenn.io/msgvault/internal/vector"
 	"go.kenn.io/msgvault/internal/vector/sqlitevec"
@@ -31,12 +34,24 @@ var embeddingsOptimizeCmd = &cobra.Command{
 
 type acceleratorWorkerRunner func(context.Context, string, string, vector.GenerationID, int, io.Writer) error
 
+const optimizeWorkerKeyStdinEnv = "MSGVAULT_OPTIMIZE_KEY_STDIN"
+
 var runAcceleratorWorkerSubprocess acceleratorWorkerRunner = func(
 	ctx context.Context, executable, databasePath string, generationID vector.GenerationID, threads int, stderr io.Writer,
 ) error {
+	key, err := sqliteutil.ProcessEncryptionKey(ctx)
+	if err != nil {
+		return err
+	}
 	// #nosec G204 -- executable is the path of the currently running msgvault binary, not user input.
 	worker := exec.CommandContext(ctx, executable, embeddingsCommandName, embeddingsOptimizeWorkerName,
 		databasePath, strconv.FormatInt(int64(generationID), 10), strconv.Itoa(threads))
+	if key != nil {
+		// Pipe the hex key via stdin rather than argv/env so it never appears
+		// in process listings or /proc/<pid>/environ on Linux.
+		worker.Env = append(os.Environ(), optimizeWorkerKeyStdinEnv+"=1")
+		worker.Stdin = strings.NewReader(hex.EncodeToString(key) + "\n")
+	}
 	worker.Stderr = stderr
 	consolewindow.Hide(worker)
 	if err := worker.Run(); err != nil {

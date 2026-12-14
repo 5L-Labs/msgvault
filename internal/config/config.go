@@ -695,6 +695,7 @@ type Config struct {
 	Remotes            map[string]RemoteConfig   `toml:"remotes,omitempty"`
 	Vector             vector.Config             `toml:"vector"`
 	Identity           IdentityConfig            `toml:"identity"`
+	Encryption         EncryptionConfig          `toml:"encryption"`
 	Fastmail           []FastmailSource          `toml:"fastmail"`
 	CardDAV            CardDAVConfig             `toml:"carddav"`
 	CardDAVConnections map[string]CardDAVConfig  `toml:"carddav_connections,omitempty"`
@@ -1435,6 +1436,7 @@ func decodeConfig(cfg *Config, path string, explicit, homeOverride bool, content
 	cfg.deferDaemonError(cfg.Server.validateDaemonSettings())
 	cfg.deferDaemonError(cfg.Sync.Validate())
 	cfg.Analytics.ApplyDefaults()
+	cfg.applyEncryptionSettings(explicit)
 	if err := cfg.Analytics.Validate(); err != nil {
 		return nil, err
 	}

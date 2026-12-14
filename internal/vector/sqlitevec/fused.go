@@ -822,6 +822,10 @@ func (b *Backend) openFusedConn(ctx context.Context) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	mainDSN, _, err = sqliteutil.PrepareDSN(ctx, mainDSN)
+	if err != nil {
+		return nil, err
+	}
 	conn, err := sql.Open(DriverName(), mainDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open main for fused: %w", err)
@@ -830,7 +834,7 @@ func (b *Backend) openFusedConn(ctx context.Context) (*sql.DB, error) {
 	// subsequent query reuses the attached connection.
 	conn.SetMaxOpenConns(1)
 	conn.SetMaxIdleConns(1)
-	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS vec`, b.path); err != nil {
+	if err := sqliteutil.AttachDatabase(ctx, conn, b.path, "vec"); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("attach vectors.db: %w", err)
 	}

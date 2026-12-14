@@ -772,9 +772,19 @@ func openEmbeddingsMetadataDBWithMode(ctx context.Context, readOnly bool) (*sql.
 			return nil, nil, nil, fmt.Errorf("resolve vectors.db: %w", err)
 		}
 	}
+	metadataDSN, encrypted, err := sqliteutil.PrepareDSN(ctx, metadataDSN)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	db, err := sql.Open("sqlite3", metadataDSN)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("open vectors.db: %w", err)
+	}
+	if encrypted {
+		if err := sqliteutil.VerifyEncryptionKey(ctx, db, vecPath); err != nil {
+			_ = db.Close()
+			return nil, nil, nil, fmt.Errorf("vectors.db: %w", err)
+		}
 	}
 	rebind := (&store.SQLiteDialect{}).Rebind
 	return db, rebind, func() { _ = db.Close() }, nil

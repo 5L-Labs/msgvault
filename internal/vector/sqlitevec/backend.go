@@ -112,6 +112,10 @@ func Open(ctx context.Context, opts Options) (*Backend, error) {
 		return nil, err
 	}
 	dsn := opts.Path
+	_, fsPath, resolveErr := sqliteutil.ResolveDSN(opts.Path)
+	if resolveErr != nil {
+		fsPath = opts.Path
+	}
 	if opts.MetadataReadOnly {
 		var path string
 		var err error
@@ -122,18 +126,29 @@ func Open(ctx context.Context, opts Options) (*Backend, error) {
 		if _, err := os.Stat(path); err != nil {
 			return nil, fmt.Errorf("existing vectors.db required: %w", err)
 		}
+		fsPath = path
 		opts.ReadOnly = true
 	}
 	if opts.ExistingOnly {
 		var err error
-		dsn, _, err = sqliteutil.ExistingReadWriteDSN(dsn)
+		dsn, fsPath, err = sqliteutil.ExistingReadWriteDSN(dsn)
 		if err != nil {
 			return nil, fmt.Errorf("resolve existing vectors.db: %w", err)
 		}
 	}
+	dsn, encrypted, err := sqliteutil.PrepareDSN(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
 	db, err := sql.Open(DriverName(), dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open vectors.db: %w", err)
+	}
+	if encrypted {
+		if err := sqliteutil.VerifyEncryptionKey(ctx, db, fsPath); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("vectors.db: %w", err)
+		}
 	}
 	if !opts.MetadataReadOnly {
 		if err := Migrate(ctx, db, opts.Dimension); err != nil {

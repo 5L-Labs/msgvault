@@ -901,6 +901,9 @@ func sameExistingPath(a, b string) bool {
 // verbatim); inside the subprocess it runs the capture locally, bracketed by
 // a freeze window held on the parent daemon.
 func runBackupCreate(cmd *cobra.Command, args []string) error {
+	if state := invocationFromCommand(cmd); state != nil && state.cfg != nil && state.cfg.Encryption.Enabled {
+		return errors.New("backup create is not supported on SQLCipher-encrypted archives; back up the encrypted msgvault.db file directly or run 'msgvault decrypt' before creating a snapshot")
+	}
 	if !isDaemonCLISubprocess() {
 		// The subprocess's own stdout is a pipe back to the daemon, never a
 		// real terminal, so its own auto-detection would always fall back to
@@ -955,6 +958,9 @@ func runBackupCreateLocal(cmd *cobra.Command) error {
 		return errors.New("configuration is unavailable")
 	}
 	cfg := state.cfg
+	if cfg.Encryption.Enabled {
+		return errors.New("backup create is not supported on SQLCipher-encrypted archives; back up the encrypted msgvault.db file directly or run 'msgvault decrypt' before creating a snapshot")
+	}
 	repo, err := resolveBackupRepo(backupCreateRepo, cfg)
 	if err != nil {
 		return err

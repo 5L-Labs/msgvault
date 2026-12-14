@@ -95,20 +95,22 @@ func (v *runtimeSaveStrings) restore(target *[]string) {
 // runtimeConfigState records runtime-only values so unrelated saves do not
 // make them permanent. A field changed after loading remains saveable.
 type runtimeConfigState struct {
-	flags               RuntimeOverrides
-	selectedRemote      *RemoteConfig // [remote] as loaded, while --remote selects another
-	bindAddr            runtimeSaveValue[string]
-	apiPort             runtimeSaveValue[int]
-	backupRepo          runtimeSaveValue[string]
-	remoteURL           runtimeSaveValue[string]
-	serverKeyFile       runtimeSaveValue[string]
-	remoteKeyFile       runtimeSaveValue[string]
-	docbankKeyFile      runtimeSaveValue[string]
-	allowInsecure       runtimeSaveValue[bool]
-	corsCredentials     runtimeSaveValue[bool]
-	remoteAllowInsecure runtimeSaveValue[bool]
-	corsOrigins         runtimeSaveStrings
-	trustedProxies      runtimeSaveStrings
+	flags                   RuntimeOverrides
+	selectedRemote          *RemoteConfig // [remote] as loaded, while --remote selects another
+	bindAddr                runtimeSaveValue[string]
+	apiPort                 runtimeSaveValue[int]
+	backupRepo              runtimeSaveValue[string]
+	remoteURL               runtimeSaveValue[string]
+	serverKeyFile           runtimeSaveValue[string]
+	remoteKeyFile           runtimeSaveValue[string]
+	docbankKeyFile          runtimeSaveValue[string]
+	allowInsecure           runtimeSaveValue[bool]
+	corsCredentials         runtimeSaveValue[bool]
+	remoteAllowInsecure     runtimeSaveValue[bool]
+	corsOrigins             runtimeSaveStrings
+	trustedProxies          runtimeSaveStrings
+	analyticsEngine         runtimeSaveValue[string]
+	analyticsAutoBuildCache runtimeSaveValue[bool]
 }
 
 func (s runtimeConfigState) restore(c *Config) {
@@ -127,6 +129,8 @@ func (s runtimeConfigState) restore(c *Config) {
 	s.remoteAllowInsecure.restore(&c.Remote.AllowInsecure)
 	s.corsOrigins.restore(&c.Server.CORSOrigins)
 	s.trustedProxies.restore(&c.Server.TrustedProxies)
+	s.analyticsEngine.restore(&c.Analytics.Engine)
+	s.analyticsAutoBuildCache.restore(&c.Analytics.AutoBuildCache)
 }
 
 func environmentSecret(prefix string) *secretSources {

@@ -120,6 +120,8 @@ func newRootCommand() *cobra.Command {
 				)
 			}
 
+			installEncryptionKeyResolver(inv.cfg)
+
 			// Resolve logging options. CLI flags override config;
 			// --verbose forces debug level regardless of other
 			// settings.

@@ -155,6 +155,9 @@ func invalidateSyncStateFile(stateFile string) error {
 // require the exclusive policy fence. A destructive mutation must not proceed
 // when invalidation or unlocking fails.
 func lockCacheAndInvalidateSyncState(s *store.Store, analyticsDir string) (func() error, error) {
+	if sqliteutil.EncryptionConfigured() {
+		return func() error { return nil }, nil
+	}
 	builderLock, err := acquireCacheBuildLock(context.Background(), analyticsDir)
 	if err != nil {
 		return nil, fmt.Errorf("serialize against cache builders: %w", err)
@@ -370,6 +373,10 @@ By default, this performs an incremental update (only adding new messages).
 		if err != nil {
 			return err
 		}
+		if (state.cfg.Encryption.Enabled || sqliteutil.EncryptionConfigured()) &&
+			(mode == buildCacheModeDefault || mode == buildCacheModeFull) {
+			return errEncryptedNoCache
+		}
 		if isDaemonBuildCacheChild() {
 			return runBuildCacheLocalMode(cmd.Context(), mode, state)
 		}
@@ -582,6 +589,9 @@ func buildCacheDerivedOnly(
 	dbPath, analyticsDir string,
 	builderOverrides ...duckdbutil.BuilderOverrides,
 ) (*buildResult, error) {
+	if sqliteutil.EncryptionConfigured() {
+		return &buildResult{Skipped: true, OutputDir: analyticsDir}, nil
+	}
 	var err error
 	dbPath, err = resolveCacheSQLitePath(dbPath)
 	if err != nil {
@@ -882,6 +892,9 @@ func buildCacheScheduled(
 	now func() time.Time,
 	builderOverrides ...duckdbutil.BuilderOverrides,
 ) (*buildResult, error) {
+	if sqliteutil.EncryptionConfigured() {
+		return &buildResult{Skipped: true, OutputDir: analyticsDir}, nil
+	}
 	var err error
 	dbPath, err = resolveCacheSQLitePath(dbPath)
 	if err != nil {
@@ -927,6 +940,9 @@ func buildCacheImpl(
 	fullRebuild, recheckStaleness bool,
 	builderOverrides ...duckdbutil.BuilderOverrides,
 ) (*buildResult, error) {
+	if sqliteutil.EncryptionConfigured() {
+		return &buildResult{Skipped: true, OutputDir: analyticsDir}, nil
+	}
 	buildCacheMu.Lock()
 	defer buildCacheMu.Unlock()
 
@@ -1103,6 +1119,9 @@ func buildCacheLockedWithOptions(
 	opts cacheBuildOptions,
 	builderOverrides ...duckdbutil.BuilderOverrides,
 ) (*buildResult, error) {
+	if sqliteutil.EncryptionConfigured() {
+		return &buildResult{Skipped: true, OutputDir: analyticsDir}, nil
+	}
 	return withFullBuildFallback(ctx, func() (*buildResult, error) {
 		return buildCacheLockedAttempt(ctx, dbPath, analyticsDir, opts, builderOverrides...)
 	}, dbPath, analyticsDir, builderOverrides...)
@@ -2788,7 +2807,7 @@ func rebuildCacheAfterWrite(ctx context.Context, dbPath string, state *invocatio
 	}
 	cfg := state.cfg
 	logger := repairLogger(state.logger)
-	if store.IsPostgresURL(dbPath) {
+	if store.IsPostgresURL(dbPath) || cfg.Encryption.Enabled || sqliteutil.EncryptionConfigured() {
 		return nil
 	}
 	analyticsDir := cfg.AnalyticsDir()
