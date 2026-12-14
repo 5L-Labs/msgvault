@@ -1,0 +1,3 @@
+htpasswd
+certs/
+upstream_auth.inc
