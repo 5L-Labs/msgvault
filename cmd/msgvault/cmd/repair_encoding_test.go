@@ -533,3 +533,41 @@ func TestRepairEncodingCancelledAfterCommittedBatchResetsEmbeddings(t *testing.T
 	require.NoError(st.DB().QueryRowContext(t.Context(), `SELECT embed_gen FROM messages WHERE id = 6`).Scan(&unrepairedGen))
 	assert.Equal(sql.NullInt64{Int64: 1, Valid: true}, unrepairedGen, "an unrepaired message keeps its embedding")
 }
+
+func TestRepairMessageFields_PaginatesOnSingleConnectionPool(t *testing.T) {
+	req := require.New(t)
+	ast := assert.New(t)
+
+	prevBatch := repairEncodingBatchSize
+	repairEncodingBatchSize = 2
+	t.Cleanup(func() { repairEncodingBatchSize = prevBatch })
+
+	st := testutil.NewSQLiteTestStore(t)
+	st.DB().SetMaxOpenConns(1)
+
+	src, err := st.GetOrCreateSourceContext(t.Context(), "gmail", "paginate@example.com")
+	req.NoError(err)
+	convID, err := st.EnsureConversation(t.Context(), src.ID, "c1", "Thread")
+	req.NoError(err)
+
+	for i := 1; i <= 5; i++ {
+		subj := fmt.Sprintf("clean-%d", i)
+		if i%2 == 1 {
+			subj = fmt.Sprintf("bad\x80-%d", i)
+		}
+		_, err := st.UpsertMessageContext(t.Context(), &store.Message{
+			ConversationID:  convID,
+			SourceID:        src.ID,
+			SourceMessageID: fmt.Sprintf("m-%d", i),
+			MessageType:     "email",
+			Subject:         sql.NullString{String: subj, Valid: true},
+		})
+		req.NoError(err)
+	}
+
+	var stats repairStats
+	reembedIDs, err := repairMessageFields(t.Context(), st, &stats, testDiscardLogger())
+	req.NoError(err)
+	ast.Len(reembedIDs, 3)
+	ast.Equal(3, stats.subjects)
+}
