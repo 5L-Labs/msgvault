@@ -828,6 +828,7 @@ func (s *Server) setupRouter() http.Handler {
 	s.registerHumaRoutes(api, apiV1)
 	s.registerPprofHandlers(mux)
 	s.mountNativeMCP(mux)
+	s.mountExportRoutes(mux)
 
 	// Registered API, debug, OpenAPI, and docs routes retain priority over the
 	// root handler. The root serves exact embedded assets and safe navigation;
